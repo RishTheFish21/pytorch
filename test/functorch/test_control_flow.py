@@ -1510,11 +1510,14 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[4, 5]"):
             view: "f32[4, 5]" = torch.ops.aten.view.default(arg0_1, [4, 5])
+
             add: "f32[4, 5]" = torch.ops.aten.add.Tensor(view, 1);  view = None
             view_1: "f32[4, 5]" = torch.ops.aten.view.default(add, [4, 5]);  add = None
             view_2: "f32[4, 5]" = torch.ops.aten.view.default(view_1, [4, 5])
+
             sin: "f32[4, 5]" = torch.ops.aten.sin.default(view_2);  view_2 = None
             sum_1: "f32[]" = torch.ops.aten.sum.default(sin);  sin = None
+
             copy_: "f32[4, 5]" = torch.ops.aten.copy_.default(arg0_1, view_1);  arg0_1 = view_1 = copy_ = None
             return (sum_1,)
 
@@ -13083,14 +13086,18 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[3, 4]"):
             add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg0_1, 1)
+
             sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
+
             copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
             return (sin,)
 
     class auto_functionalized_subgraph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[3, 4]"):
             add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg0_1, 1)
+
             sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
+
             copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
             return (sin,)
 """,
@@ -13147,8 +13154,11 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[8]", arg1_1: "f32[1]"):
             add: "f32[1]" = torch.ops.aten.add.Tensor(arg1_1, 1)
+
             add_1: "f32[8]" = torch.ops.aten.add.Tensor(arg0_1, 1)
+
             add_2: "f32[8]" = torch.ops.aten.add.Tensor(add, add_1)
+
             copy_: "f32[8]" = torch.ops.aten.copy_.default(arg0_1, add_1);  arg0_1 = add_1 = copy_ = None
             copy__1: "f32[1]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy__1 = None
             return (add_2,)
@@ -13156,8 +13166,11 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[8]", arg1_1: "f32[1]"):
             add: "f32[1]" = torch.ops.aten.add.Tensor(arg1_1, 1)
+
             add_1: "f32[8]" = torch.ops.aten.add.Tensor(arg0_1, 1)
+
             add_2: "f32[8]" = torch.ops.aten.add.Tensor(add, add_1)
+
             copy_: "f32[8]" = torch.ops.aten.copy_.default(arg0_1, add_1);  arg0_1 = add_1 = copy_ = None
             copy__1: "f32[1]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy__1 = None
             return (add_2,)
@@ -13226,16 +13239,20 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[4, 3]", arg1_1: "f32[3, 4]"):
             add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg1_1, 1)
+
             sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
             mm: "f32[3, 3]" = torch.ops.aten.mm.default(sin, arg0_1);  sin = arg0_1 = None
+
             copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy_ = None
             return (mm,)
 
     class auto_functionalized_subgraph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[4, 3]", arg1_1: "f32[3, 4]"):
             add: "f32[4, 3]" = torch.ops.aten.add.Tensor(arg0_1, 1)
+
             sin: "f32[3, 4]" = torch.ops.aten.sin.default(arg1_1);  arg1_1 = None
             mm: "f32[3, 3]" = torch.ops.aten.mm.default(sin, add);  sin = None
+
             copy_: "f32[4, 3]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
             return (mm,)
 """,
@@ -13642,14 +13659,18 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[3, 4]"):
             add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg0_1, 1)
+
             sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
+
             copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
             return (sin,)
 
     class auto_functionalized_subgraph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[3, 4]"):
             add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg0_1, 1)
+
             sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
+
             copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
             return (sin,)
 """,
@@ -13703,8 +13724,11 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[8]", arg1_1: "f32[1]"):
             add: "f32[1]" = torch.ops.aten.add.Tensor(arg1_1, 1)
+
             add_1: "f32[8]" = torch.ops.aten.add.Tensor(arg0_1, 1)
+
             add_2: "f32[8]" = torch.ops.aten.add.Tensor(add, add_1)
+
             copy_: "f32[8]" = torch.ops.aten.copy_.default(arg0_1, add_1);  arg0_1 = add_1 = copy_ = None
             copy__1: "f32[1]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy__1 = None
             return (add_2,)
@@ -13712,8 +13736,11 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[8]", arg1_1: "f32[1]"):
             add: "f32[1]" = torch.ops.aten.add.Tensor(arg1_1, 1)
+
             add_1: "f32[8]" = torch.ops.aten.add.Tensor(arg0_1, 1)
+
             add_2: "f32[8]" = torch.ops.aten.add.Tensor(add, add_1)
+
             copy_: "f32[8]" = torch.ops.aten.copy_.default(arg0_1, add_1);  arg0_1 = add_1 = copy_ = None
             copy__1: "f32[1]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy__1 = None
             return (add_2,)
@@ -13778,16 +13805,20 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[4, 3]", arg1_1: "f32[3, 4]"):
             add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg1_1, 1)
+
             sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
             mm: "f32[3, 3]" = torch.ops.aten.mm.default(sin, arg0_1);  sin = arg0_1 = None
+
             copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy_ = None
             return (mm,)
 
     class auto_functionalized_subgraph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[4, 3]", arg1_1: "f32[3, 4]"):
             add: "f32[4, 3]" = torch.ops.aten.add.Tensor(arg0_1, 1)
+
             sin: "f32[3, 4]" = torch.ops.aten.sin.default(arg1_1);  arg1_1 = None
             mm: "f32[3, 3]" = torch.ops.aten.mm.default(sin, add);  sin = None
+
             copy_: "f32[4, 3]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
             return (mm,)
 """,
@@ -13917,9 +13948,12 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[2]", arg1_1: "f32[8]"):
             add: "f32[2]" = torch.ops.aten.add.Tensor(arg0_1, -1);  arg0_1 = None
+
             add_1: "f32[8]" = torch.ops.aten.add.Tensor(arg1_1, -1)
+
             sum_1: "f32[]" = torch.ops.aten.sum.default(add_1)
             add_2: "f32[2]" = torch.ops.aten.add.Tensor(add, sum_1);  add = sum_1 = None
+
             copy_: "f32[8]" = torch.ops.aten.copy_.default(arg1_1, add_1);  arg1_1 = add_1 = copy_ = None
             return (add_2,)
 """,
@@ -13976,8 +14010,11 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[4]", arg1_1: "f32[4]", arg2_1: "f32[4]"):
             add: "f32[4]" = torch.ops.aten.add.Tensor(arg1_1, arg0_1)
+
             add_1: "f32[4]" = torch.ops.aten.add.Tensor(arg2_1, add)
+
             sub: "f32[4]" = torch.ops.aten.sub.Tensor(arg0_1, 1);  arg0_1 = None
+
             copy_: "f32[4]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy_ = None
             copy__1: "f32[4]" = torch.ops.aten.copy_.default(arg2_1, add_1);  arg2_1 = add_1 = copy__1 = None
             return (sub,)
@@ -14023,7 +14060,9 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[2]", arg1_1: "i64[]"):
             add: "i64[]" = torch.ops.aten.add.Tensor(arg1_1, 1)
+
             lt: "b8[]" = torch.ops.aten.lt.Scalar(add, 3)
+
             copy_: "i64[]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy_ = None
             return lt
 
@@ -14085,8 +14124,10 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[2]", arg1_1: "f32[4]"):
             add: "f32[4]" = torch.ops.aten.add.Tensor(arg1_1, -1)
+
             sum_1: "f32[]" = torch.ops.aten.sum.default(add)
             add_1: "f32[2]" = torch.ops.aten.add.Tensor(arg0_1, sum_1);  arg0_1 = sum_1 = None
+
             copy_: "f32[4]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy_ = None
             return (add_1,)
 """,
