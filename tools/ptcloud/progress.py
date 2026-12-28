@@ -19,6 +19,7 @@ from tools.ptcloud.common import count
 from tools.ptcloud.logger import (
     ansi,
     bold,
+    colored,
     detail_level,
     dim,
     LEVEL_WIDTH,
@@ -26,6 +27,7 @@ from tools.ptcloud.logger import (
     magenta,
     MARGIN,
     red,
+    strip_ansi,
     terminal,
     through,
 )
@@ -484,7 +486,8 @@ class Block:
             up = UP.format(len(self.rows)) if self.rows else ""
             named = TITLE.format(title) if title != self.title else ""
             self.rows, self.title = rows, title
-            cut = WRAP.format("l") + "".join(row + END for row in rows)
+            shown = rows if colored(self.terminal) else list(map(strip_ansi, rows))
+            cut = WRAP.format("l") + "".join(row + END for row in shown)
             text = up + named + above.replace("\n", END) + cut + WRAP.format("h")
             self.terminal.write(text + BELOW)
             self.terminal.flush()

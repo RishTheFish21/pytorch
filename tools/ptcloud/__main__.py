@@ -5,22 +5,48 @@ import contextlib
 import itertools
 import json
 import os
+import re
 import shlex
+import signal
 import sys
 from datetime import date
 from pathlib import Path
 from typing import Any
 
+from tools.ptcloud.logger import colored, LEVEL_NAMES, log, setup_logger
+
+
+OLDEST_MODAL = (1, 7, 1)
+
+
+def _check_modal() -> None:
+    """Exit unless Modal's SDK, which the imports below need, is there and new enough."""
+    try:
+        import modal
+
+        if tuple(map(int, re.findall(r"\d+", modal.__version__))) >= OLDEST_MODAL:
+            return
+        found = f"found {modal.__version__}"
+    except ImportError as error:
+        found = str(error)
+    needs = f"modal>={'.'.join(map(str, OLDEST_MODAL))}"
+    told = needs, found, needs
+    setup_logger()
+    log.error("ptcloud requires %s (%s); install with: pip install '%s'", *told)
+    sys.exit(1)
+
+
+_check_modal()
+
 import modal
 
 from tools.ptcloud import build, common, progress, run, stats, stress, sync, test
-from tools.ptcloud.logger import LEVEL_NAMES, log, setup_logger
 
 
 PROG = "python -m tools.ptcloud"
 RUN_USAGE = f"{PROG} [OPTIONS] run (COMMAND [ARGS...] | --list-warm)"
 TEST_USAGE = (
-    f"{PROG} [OPTIONS] test [--list] [--max-containers N]"
+    f"{PROG} [OPTIONS] test [--list] [--max-containers N] [--no-periodic]"
     " [-e NAME=VALUE]... PATH... [-- PYTEST_ARGS...]"
 )
 STRESS_USAGE = f"{PROG} [OPTIONS] stress [--round N]"
@@ -78,13 +104,19 @@ class _Parser(argparse.ArgumentParser):
 
     def print_help(self, file: Any = None) -> None:
         stream = sys.stdout if file is None else file
-        color = (
-            hasattr(stream, "isatty")
-            and stream.isatty()
-            and "NO_COLOR" not in os.environ
-            and os.environ.get("TERM") != "dumb"
-        )
-        self._print_message(self.format_help(color=color), stream)
+        self._print_message(self.format_help(color=colored(stream)), stream)
+
+
+def _gpu(spec: str) -> str:
+    name, colon, count = spec.upper().partition(":")
+    known = run.GPUS.get(name)
+    if known and (not colon or count in map(str, range(1, known.max_count + 1))):
+        return name if not colon or count == "1" else f"{name}:{count}"
+    names = ", ".join(run.GPUS)
+    most = f", up to {known.max_count} for {name}" if known else ""
+    raise argparse.ArgumentTypeError(
+        f"invalid GPU {spec!r}: expected one of {names} (with optional :N count{most})"
+    )
 
 
 def _env_pair(spec: str) -> tuple[str, str]:
@@ -115,9 +147,9 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     )
     runner_group.add_argument(
         "--gpu",
-        type=str.upper,  # as Modal does
-        choices=run.GPU_CHOICES,
-        help="GPUs as Modal names them, with :N for N of them (default: none)",
+        type=_gpu,
+        metavar="GPU[:N]",
+        help=f"one of {', '.join(run.GPUS)}, with :N for N of them (default: none)",
     )
     runner_group.add_argument(
         "--cpu",
@@ -145,7 +177,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     build_group.add_argument(
         "--build-force",
         action="store_true",
-        help="build now, even if nothing the build reads has changed",
+        help="build cold, on CI's image, even if nothing the build reads has changed",
     )
     build_group.add_argument(
         "--build-env",
@@ -203,7 +235,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         "memory fit. The run's result is one JSON document on stdout, with each test "
         "that fails, and the exit code is 1 if any does, or if something a PATH names "
         "could not be listed: a test that its file lacks, or a file that run_test.py "
-        "doesn't run in the container. PYTEST_ARGS go to the "
+        "doesn't run in the container, or 5 if no test matches. PYTEST_ARGS go to the "
         "collection and to every test file, so -- -k linear runs fewer tests. On GPU "
         "runs, ptcloud defaults PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda for files and "
         "directories, and PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=GENERIC for "
@@ -286,7 +318,14 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         metavar="YYYY-MM-DD",
         help="inclusive UTC end date (default: today)",
     )
-    options, rest = parser.parse_args(argv[:split]), argv[split + 1 :]
+    options, unknown = parser.parse_known_args(argv[:split])
+    rest = argv[split + 1 :]
+    if unknown:
+        # ptcloud's own options, which argparse knows only before the subcommand
+        names = dict.fromkeys(arg.partition("=")[0] for arg in unknown)
+        own = ", ".join(name for name in names if name in parser._option_string_actions)
+        hint = f" (hint: put {own} before '{options.subcommand}')" if own else ""
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}{hint}")
     if options.subcommand is None:
         parser.print_help(sys.stderr)
         sys.exit(2)
@@ -331,16 +370,19 @@ def main() -> int:
     if options.subcommand == "stress":
         return stress.benchmark(options)
     if options.subcommand == "stats":
-        print(json.dumps(stats.report(options.start_date, options.end_date), indent=2))
+        print(
+            json.dumps(stats.report(options.start_date, options.end_date), indent=2),
+            flush=True,
+        )
         return 0
     if options.subcommand == "run" and options.list_warm:
-        print(json.dumps(run.list_warm(), indent=2))
+        print(json.dumps(run.list_warm(), indent=2), flush=True)
         return 0
     testing = options.subcommand == "test"
     yours = options.env if testing else {}
     chosen: list[test.Selection] = []
     if testing:
-        test.check_env(yours)
+        test.check_env(yours, arguments)
         ignored = sorted(
             name
             for name in os.environ
@@ -356,7 +398,8 @@ def main() -> int:
         chosen = test.resolve(options.paths, table)
     size = test.resources if testing else run.resources
     resources = size(options.gpu, options.cpu, options.memory)
-    rates = modal.Workspace.from_context().billing.rates()
+    ws = modal.Workspace.from_context()
+    rates = ws.billing.rates()  # ws has no name until this asks Modal
     # Before building: it exits if Modal's rate card lacks the GPU
     rate = run.hourly_rate(resources, rates, kind="" if testing else "_sandbox")
     root = common.repo_root()
@@ -364,7 +407,7 @@ def main() -> int:
     os.chdir(root)
     with build.locked(common.ptcloud_dir()) as scratch:
         commit = sync.snapshot_tree()
-        told = options, commit, scratch, [resources]
+        told = options, ws.name, commit, scratch, [resources]
         ((image, usage, build_key),) = build.images(*told)
     if testing:
         meter = progress.Meter(resources.gpu, rate, build.cost(usage, rates))
@@ -398,9 +441,15 @@ def main() -> int:
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        with common.killable():
+            sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(common.INTERRUPTED)
+    except BrokenPipeError:
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        sys.exit(128 + signal.SIGPIPE)
     except modal.exception.Error as error:  # ptcloud logs its own errors and exits
         log.error("%s", error)
+        build.hint(error)
         sys.exit(1)

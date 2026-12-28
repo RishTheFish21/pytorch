@@ -1,10 +1,12 @@
 """ptcloud's log, on stderr so your command's output on stdout stays untouched. Each
 line starts with "ptcloud", the time and the level, except the builder's output: logged
-with extra=VERBATIM, it passes through as the builder printed it."""
+with extra=VERBATIM, it passes through as the builder printed it. Colors are for
+terminals only, and not with NO_COLOR set or TERM=dumb."""
 
 import contextlib
 import logging
 import os
+import re
 import sys
 from collections.abc import Iterator
 from contextvars import ContextVar
@@ -20,6 +22,7 @@ _GREEN = 32
 _YELLOW = 33
 _MAGENTA = 35
 _CYAN = 36
+_ANSI = re.compile(r"\033\[[\d;]*[mK]")  # SGR color and GCC's trailing line-erase codes
 # Each level's name and color, least severe first
 _LEVELS = {
     logging.DEBUG: ("debug", _CYAN),
@@ -65,8 +68,23 @@ def dim(text: str) -> str:
     return ansi(text, _DIM)
 
 
+def colored(stream: Any = None) -> bool:
+    """Whether this stream takes color: a terminal, without NO_COLOR or TERM=dumb."""
+    target = sys.stderr if stream is None else stream
+    plain = "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb"
+    return hasattr(target, "isatty") and target.isatty() and not plain
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI.sub("", text)
+
+
 class _Formatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
+        line = self.styled(record)
+        return line if colored() else strip_ansi(line)
+
+    def styled(self, record: logging.LogRecord) -> str:
         if getattr(record, "verbatim", False):
             return record.getMessage()
         if getattr(record, "continued", False):

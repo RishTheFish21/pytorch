@@ -1,6 +1,7 @@
 """Which build image a run starts from: ptcloud's directory keeps the newest one of each
 lineage in builds/<key>.json.gz. Each build starts from the one before it and recompiles
-only what changed. A record is written once its image exists."""
+only what changed, until the lineage is old enough to start anew. A record is written
+once its image exists."""
 
 import gzip
 import hashlib
@@ -18,8 +19,9 @@ from tools.ptcloud.recipe import runtime_files, STAGE2_DIRS
 
 
 TTL = 30 * 24 * 3600  # Modal's default snapshot retention: 30 days
-RENEW_AFTER = 25 * 24 * 3600  # older images are rebuilt so the lineage outlives the TTL
-EXPIRES_AFTER = TTL - 3600  # an hour of margin for the sandbox that boots from it
+# An older lineage starts anew, on what CI's image is by then. None of its images is
+# older than it is, so the TTL ends none that is in use
+RENEW_AFTER = 25 * 24 * 3600
 
 # Read by pip, by CMake's configure step or by the builder's other steps in
 # recipe.py, rather than by ninja: with recipe.runtime_files
@@ -43,7 +45,7 @@ SOURCE_DIRS = ("aten/", "c10/", "caffe2/", "functorch/csrc/", "torch/csrc/")
 class Build:
     image_id: str
     commit: str
-    taken: float  # time.time() when the image was taken
+    started: float  # time.time() when the cold build of its lineage began
     # What a record adds for the next build
     inputs: frozenset[str] = frozenset()  # the repository files the build read
     base: str = ""  # the registry reference of CI's image that lineage started on

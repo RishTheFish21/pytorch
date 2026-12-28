@@ -1,7 +1,8 @@
 """What the rest of ptcloud shares: git, the worktree it runs in, whose Modal account it
-uses, and the directory where it keeps its state."""
+uses, the directory where it keeps its state, and how a signal ends it."""
 
 import asyncio
+import contextlib
 import functools
 import getpass
 import hashlib
@@ -12,7 +13,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+from types import FrameType
 
 import modal
 
@@ -20,6 +23,39 @@ from tools.ptcloud.logger import log
 
 
 INTERRUPTED = 128 + signal.SIGINT  # the shell's exit code for Ctrl-C
+
+
+class Killed(SystemExit):
+    """SIGTERM or SIGHUP ends ptcloud, with the shell's exit code for it."""
+
+
+@contextlib.contextmanager
+def killable() -> Iterator[None]:
+    """For the block, SIGTERM and SIGHUP raise Killed, so that what runs on Modal is ended
+    too. Under nohup, SIGHUP stays ignored."""
+    handled = [signal.SIGTERM]
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        handled.append(signal.SIGHUP)
+
+    def kill(signum: int, frame: FrameType | None) -> None:
+        for each in handled:  # a second one must not cut the cleanup short
+            signal.signal(each, signal.SIG_IGN)
+        # Once more in a second, unless an exception is already unwinding cleanup:
+        # Modal's SDK drops an exception that comes just as what it waits for arrives
+        signal.signal(signal.SIGALRM, lambda *_: kill(signum, None))
+        signal.alarm(1)
+        if sys.exception() is None:
+            raise Killed(128 + signum)
+
+    before = {each: signal.getsignal(each) for each in (*handled, signal.SIGALRM)}
+    try:
+        for each in handled:
+            signal.signal(each, kill)
+        yield
+    finally:
+        signal.alarm(0)
+        for each, handler in before.items():
+            signal.signal(each, handler)
 
 
 def count(n: int, noun: str) -> str:

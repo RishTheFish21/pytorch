@@ -7,12 +7,14 @@ import asyncio
 import contextlib
 import gzip
 import io
+import itertools
 import json
 import logging
 import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -43,6 +45,9 @@ if IS_WINDOWS:  # ptcloud needs fcntl, so it can't be imported there
         sys.exit(0)
     raise unittest.SkipTest("ptcloud runs on Linux and macOS")
 
+import fcntl
+
+
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE / "local_modal"), str(HERE.parents[2])]
 
@@ -54,6 +59,7 @@ from tools.ptcloud import (
     common,
     inputs,
     lineage,
+    logger,
     progress,
     recipe,
     run,
@@ -155,6 +161,13 @@ class TestUnits(TestCase):
                     "run --list-warm ls",
                     "run ls --list-warm",
                     "--gpu K80 run ls",
+                    "--gpu L4:1 stress",
+                    "--gpu A10:4 run ls",
+                    "--gpu H100!:8 run ls",
+                    "--gpu A10:5 run ls",
+                    "--gpu L4:0 run ls",
+                    "--gpu L4:02 run ls",
+                    "--gpu L4:2:1 run ls",
                     "--cpu 3 run ls",
                     "--build-env A run ls",
                     "--build-env 1A=1 run ls",
@@ -164,6 +177,11 @@ class TestUnits(TestCase):
                     "test -e A= test/",
                     "test --max-containers -1 test/",
                     "test --max-containers 0 test/ -- -k a",
+                    "test --gpu L4 test/",
+                    "test --bogus test/",
+                    "run --gpu=L4 pytest",
+                    "run pytest --gpu L4",
+                    "stress --log-level debug --build-force",
                     "stress --round 0",
                     "stress -- -k a",
                     "--gpu T4 stress",
@@ -179,7 +197,14 @@ class TestUnits(TestCase):
 run: the command to run goes after run
 run --list-warm ls: --list-warm takes no command
 run ls --list-warm: fine
---gpu K80 run ls: argument --gpu: invalid choice: K80
+--gpu K80 run ls: argument --gpu: invalid GPU K80: expected one of T4, L4, A10, L40S, A100, A100-40GB, A100-80GB, RTX-PRO-6000, H100, H100!, H200, B200, B200+, B300 (with optional :N count)
+--gpu L4:1 stress: fine
+--gpu A10:4 run ls: fine
+--gpu H100!:8 run ls: fine
+--gpu A10:5 run ls: argument --gpu: invalid GPU A10:5: expected one of T4, L4, A10, L40S, A100, A100-40GB, A100-80GB, RTX-PRO-6000, H100, H100!, H200, B200, B200+, B300 (with optional :N count, up to 4 for A10)
+--gpu L4:0 run ls: argument --gpu: invalid GPU L4:0: expected one of T4, L4, A10, L40S, A100, A100-40GB, A100-80GB, RTX-PRO-6000, H100, H100!, H200, B200, B200+, B300 (with optional :N count, up to 8 for L4)
+--gpu L4:02 run ls: argument --gpu: invalid GPU L4:02: expected one of T4, L4, A10, L40S, A100, A100-40GB, A100-80GB, RTX-PRO-6000, H100, H100!, H200, B200, B200+, B300 (with optional :N count, up to 8 for L4)
+--gpu L4:2:1 run ls: argument --gpu: invalid GPU L4:2:1: expected one of T4, L4, A10, L40S, A100, A100-40GB, A100-80GB, RTX-PRO-6000, H100, H100!, H200, B200, B200+, B300 (with optional :N count, up to 8 for L4)
 --cpu 3 run ls: argument --cpu: invalid choice: 3
 --build-env A run ls: argument --build-env: expected NAME=VALUE
 --build-env 1A=1 run ls: argument --build-env: expected NAME=VALUE
@@ -189,6 +214,11 @@ test -e A test/: argument -e/--env: expected NAME=VALUE
 test -e A= test/: fine
 test --max-containers -1 test/: --max-containers must be 0 (unbounded) or more
 test --max-containers 0 test/ -- -k a: fine
+test --gpu L4 test/: unrecognized arguments: --gpu (hint: put --gpu before test)
+test --bogus test/: unrecognized arguments: --bogus
+run --gpu=L4 pytest: unrecognized arguments: --gpu=L4 (hint: put --gpu before run)
+run pytest --gpu L4: fine
+stress --log-level debug --build-force: unrecognized arguments: --log-level debug --build-force (hint: put --log-level, --build-force before stress)
 stress --round 0: --round must be at least 1
 stress -- -k a: stress takes no pytest arguments
 --gpu T4 stress: stress supports only --gpu L4 or --gpu A10
@@ -218,6 +248,24 @@ stats -- -k a: stats takes no extra arguments""",
         )
         self.assertEqual(options.build_env, {"A": "2"})
         self.assertEqual(options.env, {"B": "x=y", "C": ""})
+
+    def test_help(self) -> None:
+        """Each subcommand's usage has all of its options, and the GPUs are not expanded."""
+
+        def shown(*args: str) -> str:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertRaises(SystemExit, __main__.parse_args, [*args, "--help"])
+            return plain(out.getvalue())
+
+        with mock.patch.dict("os.environ", COLUMNS="80"):
+            top = shown()
+            for name in ("run", "test", "stress", "stats"):
+                said = shown(name)
+                usage = re.search(r"^usage: (.*)", said, re.MULTILINE)[1]
+                self.assertIn(usage, top)
+                flags = re.findall(r"^  (-[\w-]+)", said, re.MULTILINE)
+                self.assertEqual([f for f in flags if f not in usage], ["-h"], name)
+        self.assertNotIn("L4:2", top)
 
     def test_sizes(self) -> None:
         """What a container has by default, with a build for its GPU, and how many test
@@ -306,15 +354,19 @@ H100:8 9.0: 16 cores 64 GiB 11 at once; run 64 336""",
         self.assertEqual(set(test.default_env({}, None, []).values()), {()})
         slow = {"PYTORCH_TEST_WITH_SLOW": "1"}
         self.assertEqual(refused(test.check_env, slow), "fine")
-        for bad in (
-            {"PYTORCH_COMPARE_XLA": "0"},
-            {"PYTORCH_COLLECT_EXPECT": "1"},
-            {"OMP_NUM_THREADS": "1"},
-            {"PYTHONPATH": "/tmp"},
-            {"NUM_PARALLEL_PROCS": "2"},
-            {"PYTORCH_TEST_RUN_EVERYTHING_IN_SERIAL": "0"},
+        for name, value in (
+            ("PYTORCH_COMPARE_XLA", "0"),
+            ("PYTORCH_COLLECT_EXPECT", "1"),
+            ("EXPECTTEST_ACCEPT", "0"),  # which expecttest takes for a yes
+            ("OMP_NUM_THREADS", "1"),
+            ("PYTHONPATH", "/tmp"),
+            ("NUM_PARALLEL_PROCS", "2"),
+            ("PYTORCH_TEST_RUN_EVERYTHING_IN_SERIAL", "0"),
         ):
-            self.assertNotEqual(refused(test.check_env, bad), "fine", bad)
+            instead = f"use `python -m tools.ptcloud run env {name}={value} "
+            self.assertIn(instead, refused(test.check_env, {name: value}))
+        self.assertIn("--accept", refused(test.check_env, {}, ["--accept"]))
+        self.assertEqual(refused(test.check_env, {}, ["-k", "foo"]), "fine")
 
     def test_config(self) -> None:
         """What a build has for a GPU, or for none, where you say nothing of it."""
@@ -999,6 +1051,49 @@ ptcloud <now> ????? testing 0% ? 0/211 tests ? 2/2 containers ? 0:00 ? ~$0.00
   testing 55% ? 5/9 tests ? 1/1 container ? 11:00""",
         )
 
+    def test_colors(self) -> None:
+        """A terminal gets the log's lines in color, unless you want none or it has none."""
+        kinds = logger.RING, {**logger.CONTINUED, "margin": "Logs"}, logger.VERBATIM
+        told = {"levelno": logging.INFO, "msg": logger.magenta("$1") + "\033[K"}
+        records = [logging.makeLogRecord({**told, **kind}) for kind in kinds]
+
+        def lines(tty: bool, **env: str) -> str:
+            stderr = mock.Mock(**{"isatty.return_value": tty})
+            with (
+                mock.patch.dict("os.environ", env, clear=True),
+                mock.patch.object(sys, "stderr", stderr),
+            ):
+                said = "\n".join(map(logger._Formatter().format, records))
+            said = re.sub(r"\d\d:\d\d:\d\d", "<now>", said)
+            return said.replace("\033", "^").replace("\a", "$")
+
+        self.assertExpectedInline(
+            lines(True, TERM="xterm"),
+            """\
+$^[2mptcloud^[0m ^[2m<now>^[0m ^[32m info^[0m ^[35m$1^[0m^[K
+                  ^[2mLogs^[0m ^[35m$1^[0m^[K
+^[35m$1^[0m^[K""",
+        )
+        self.assertExpectedInline(
+            lines(False, TERM="xterm"),
+            """\
+ptcloud <now>  info $1
+                  Logs $1
+$1""",
+        )
+        for env in ({"NO_COLOR": "1"}, {"TERM": "dumb"}):
+            self.assertEqual(lines(True, **env), f"${lines(False)}", env)
+        # NO_COLOR also strips colors from progress.Block's live rows on a terminal
+        screen, plain = io.StringIO(), {"NO_COLOR": "1", "TERM": "xterm"}
+        with (
+            mock.patch.object(screen, "isatty", return_value=True),
+            mock.patch.dict("os.environ", plain, clear=True),
+            progress.Block(screen) as block,
+        ):
+            block.draw([logger.magenta("$1")], "title")
+        self.assertIn("$1\033[K\n", screen.getvalue())
+        self.assertNotIn("\033[35m", screen.getvalue())
+
     def test_block(self) -> None:
         """What a terminal gets: rows that are drawn again in place, under the log."""
         terminal = io.StringIO()
@@ -1050,7 +1145,7 @@ two^[K
 
     def test_records(self) -> None:
         """A build's record comes back only whole."""
-        built = lineage.Build("im-1", "a" * 40, 5.0, frozenset({"x"}), "ci:img-1")
+        built = lineage.Build("im-1", "a" * 40, 2.0, frozenset({"x"}), "ci:img-1")
         path = Path(self.enterContext(tempfile.TemporaryDirectory()), "key.json.gz")
         self.assertIsNone(lineage.read(path))
         lineage.write(path, built)
@@ -1059,6 +1154,38 @@ two^[K
         for broken in (b"", raw[:-9], raw[:10] * 2, gzip.compress(b"{}")):
             path.write_bytes(broken)
             self.assertIsNone(lineage.read(path))
+
+    def test_hints(self) -> None:
+        """What to do when Modal has lost a build image, which two of its errors can say."""
+        gone = "the build image is gone: pass --build-force to build a new one"
+        for name, said, hints in (
+            ("NotFoundError", "Image im-1a not found", [gone]),
+            ("ConflictError", "Could not find image with ID im-1a", [gone]),
+            ("NotFoundError", "Sandbox sb-1a not found", []),
+            ("NotFoundError", "Environment 'sim-1' not found", []),
+            ("ConflictError", "Sandbox already finished", []),
+            ("ImageBuildError", "Image build for im-1a failed", []),
+        ):
+            with logged() as lines:
+                build.hint(getattr(modal.exception, name)(said))
+            self.assertEqual(lines, hints, said)
+
+    def test_upstream(self) -> None:
+        """Which remote URLs point at pytorch/pytorch: github.com or an SSH host alias."""
+        for url, found in (
+            ("https://GitHub.com/PyTorch/PyTorch/", True),
+            ("github.com:pytorch/pytorch", True),
+            ("git@github-work:pytorch/pytorch.git", True),
+            ("ssh://git@ssh.github.com:443/pytorch/pytorch.git", True),
+            ("https://github.com/pytorch/pytorch-canary", False),
+            ("https://github.com/notpytorch/pytorch", False),
+            ("https://github.example.com/pytorch/pytorch", False),
+            ("https://github-enterprise.corp.com/pytorch/pytorch", False),
+            ("ssh://git@github-enterprise.corp.com/pytorch/pytorch", False),
+            ("/home/me/github/pytorch/pytorch", False),
+            ("github/pytorch/pytorch", False),
+        ):
+            self.assertEqual(bool(sync.UPSTREAM.search(url)), found, url)
 
     @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "needs CMake")
     def test_inputs(self) -> None:
@@ -1129,6 +1256,143 @@ git fetch -q | git checkout -q | ccache -z && | retry bash scripts/install_trito
                 with self.assertRaises(OSError):
                     build.build(None, Path(tmp, "no", "bundle"), {}, output, **how)
                 sdk.Sandbox.create.assert_not_called()
+                # SIGTERM leaves no time to save the cache
+                builder.reset_mock()
+                builder.filesystem.copy_from_local.side_effect = common.Killed(143)
+                with self.assertRaises(common.Killed):
+                    build.build(None, bundle, {}, output, **how)
+                builder.exec.assert_not_called()
+                builder.terminate.assert_called_once()
+
+    def test_killable(self) -> None:
+        """SIGTERM and SIGHUP end ptcloud once, with their exit code, also if Modal's SDK
+        drops the exception, and leave no trace. nohup keeps SIGHUP away."""
+        both = signal.SIGTERM, signal.SIGHUP
+        self.addCleanup(signal.signal, both[1], signal.signal(both[1], signal.SIG_DFL))
+
+        def handlers() -> list[Any]:
+            return [signal.getsignal(each) for each in (*both, signal.SIGALRM)]
+
+        before = handlers()
+        for signum, code in zip(both, (143, 129)):
+            with self.assertRaises(common.Killed) as caught, common.killable():
+                try:
+                    signal.raise_signal(signum)
+                finally:  # which nothing cuts short
+                    ignored = handlers()[:2]
+                    signal.raise_signal(signal.SIGALRM)
+            self.assertEqual(ignored, [signal.SIG_IGN] * 2)
+            self.assertEqual(caught.exception.code, code)
+            self.assertEqual(handlers(), before)
+        with self.assertRaises(common.Killed) as caught, common.killable():
+            with contextlib.suppress(common.Killed):
+                signal.raise_signal(signal.SIGHUP)
+            self.assertTrue(signal.alarm(0))
+            signal.raise_signal(signal.SIGALRM)
+        self.assertEqual(caught.exception.code, 129)
+        # SIGHUP arriving while another error is unwinding must not cut cleanup short
+        cleaned = False
+        with self.assertRaises(OSError), common.killable():
+            try:
+                raise OSError("terminal gone")
+            finally:
+                signal.raise_signal(signal.SIGHUP)
+                signal.raise_signal(signal.SIGALRM)
+                cleaned = True
+        self.assertTrue(cleaned)
+        # Waiting on build.locked() is still interruptible by SIGTERM
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (root / "lock").open("w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                timer = threading.Timer(0.1, os.kill, [os.getpid(), signal.SIGTERM])
+                timer.start()
+                try:
+                    with self.assertRaises(common.Killed) as caught, common.killable():
+                        with build.locked(root):
+                            pass
+                finally:
+                    timer.cancel()
+        self.assertEqual(caught.exception.code, 143)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        with common.killable():
+            signal.raise_signal(signal.SIGHUP)
+
+    def test_runner_ends(self) -> None:
+        """A runner stays warm after a command that ended by itself, and after nothing else.
+        The one that a run gets beside a busy one always ends, and that one is left alone."""
+        size, image = run.resources(None, 1, None), mock.Mock(image_id="im", commit="c")
+        ends = [("execute", None), ("sync_files", SystemExit(1)), ("show", OSError())]
+        ends += [("execute", KeyboardInterrupt()), ("execute", common.Killed(143))]
+        for (step, error), state in itertools.product(ends, ("new", "warm", "busy")):
+            with (
+                self.subTest(step=step, error=error, state=state),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.multiple(run, modal=mock.DEFAULT, sync_files=mock.DEFAULT),
+                mock.patch.object(run, "ptcloud_dir", return_value=Path(tmp)),
+                mock.patch.object(run, "execute", return_value=3),
+                mock.patch.object(run, step, side_effect=error, return_value=3),
+                open(Path(tmp, "no-gpu-1-8192.lock"), "w") as lock,
+            ):
+                started = run.modal.Sandbox.create.return_value
+                noted = run.modal.Sandbox.from_id.return_value
+                started.object_id, noted.object_id = "sb-new", "sb-old"
+                noted.poll.return_value = None
+                saved = Path(tmp, "no-gpu-1-8192.json")
+                if state != "new":
+                    old = {"sandbox": "sb-old", "image": "im", "commit": "c"}
+                    saved.write_text(json.dumps(old))
+                if state == "busy":
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    code = run.command(image, "d", size, Decimal(1), ["ls"], "")
+                except BaseException as raised:
+                    self.assertIs(raised, error)
+                else:
+                    self.assertEqual(code, 3)
+                runner = noted if state == "warm" else started
+                ended = bool(error) or state == "busy"
+                self.assertEqual(runner.terminate.call_count, ended)
+                self.assertEqual(saved.exists(), state == "busy" or not error)
+                if state == "busy":
+                    noted.terminate.assert_not_called()
+                    self.assertEqual(json.loads(saved.read_text()), old)
+
+    def test_time_out(self) -> None:
+        """A command that ran out of time, as Modal says it in one of two ways, ends ptcloud
+        with a code of its own. SIGKILL can also be the end of one that had time left."""
+        for said, limit, code in (
+            (-1, 9, 124),
+            (137, 0, 124),
+            (137, 9, 137),
+            (0, 0, 0),
+        ):
+            process = mock.Mock(stdout=[], **{"wait.return_value": said})
+            sandbox = mock.Mock(**{"exec.return_value": process})
+            with mock.patch.object(run, "COMMAND_TIMEOUT", limit), logged() as lines:
+                try:
+                    got, late = run.execute(sandbox, ["pytest"], ""), False
+                except SystemExit as end:
+                    got, late = end.code, True
+            self.assertEqual((got, late), (code, said == -1 or not limit and said > 0))
+            self.assertEqual("timed out" in "".join(lines), late)
+            self.assertEqual(sandbox.exec.call_args.kwargs["timeout"], limit)
+
+    def test_full_disk(self) -> None:
+        """A full disk ends ptcloud with an error: only a closed pipe is none."""
+        process = mock.Mock(stdout=[b"a"], **{"wait.return_value": 0})
+        sandbox = mock.Mock(**{"exec.return_value": process})
+        full = mock.Mock(**{"buffer.flush.side_effect": OSError(28, "disk full")})
+        with mock.patch.object(sys, "stdout", full), self.assertRaises(OSError):
+            run.execute(sandbox, ["cat"], "")
+
+    def test_list_warm(self) -> None:
+        """Another run may end a warm runner just as list_warm looks at it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "a/sandboxes").mkdir(parents=True)
+            Path(tmp, "a/sandboxes/gone.json").symlink_to("nowhere")
+            with mock.patch.object(run, "ptcloud_dir", return_value=Path(tmp, "a")):
+                self.assertEqual(run.list_warm(), [])
 
     def test_secrets(self) -> None:
         for path in (".env", "a/.env.local", "id_rsa", "b/key.PEM", "credentials.json"):

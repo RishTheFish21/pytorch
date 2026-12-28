@@ -44,10 +44,18 @@ from torch.testing._internal.common_utils import (
 # test, and on ROCm no more files at once than there are GPUs
 gloo = torch.distributed.is_available() and torch.distributed.is_gloo_available()
 other = IS_S390X or TEST_WITH_ASAN or torch.version.hip
+# One of CI's Linux CPU jobs is enough. ptcloud's containers are no CI job, though they
+# have the BUILD_ENVIRONMENT that CI's images set
+job, why = os.environ.get("BUILD_ENVIRONMENT", ""), ""
 if not IS_LINUX or other or not gloo:
+    why = "no container can be a process of this build"
+elif IS_CI and re.search("clang|aarch64|no-ops", job):
+    why = f"CI runs these tests in one Linux CPU job, not in {job}"
+if why:
     if __name__ == "__main__":
+        print(f"skipped: {why}")
         sys.exit(0)
-    raise unittest.SkipTest("no container can be a process of this build")
+    raise unittest.SkipTest(why)
 
 import fcntl
 
@@ -312,19 +320,29 @@ class Place:
         (self.root / name).parent.mkdir(parents=True, exist_ok=True)
         (self.root / name).write_text(text)
 
-    def ptcloud(self, *args: str, cwd: str = "", stop: str = "", **env: str) -> str:
+    def ptcloud(
+        self,
+        *args: str,
+        cwd: str = "",
+        stop: str = "",
+        by: int = signal.SIGINT,
+        **env: str,
+    ) -> str:
         """What ptcloud says: its log, its document or its command's output, and its exit
-        code. With stop, it gets a Ctrl-C once there is a file of that name."""
+        code. With stop, it gets a Ctrl-C, or another signal, once there is a file of that
+        name, and again for each more name in it."""
         command = [sys.executable, "-m", "tools.ptcloud", *args]
         where = {"cwd": self.root / cwd, "env": {**self.env, **env}}
         pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
         with subprocess.Popen(command, **where, **pipes) as process:
-            while stop and process.poll() is None:
-                if glob.glob(stop, root_dir=self.where):  # what vanishes is no error
-                    time.sleep(1)  # for what it does right after that
-                    process.send_signal(signal.SIGINT)
-                    break
-                time.sleep(0.2)
+            for name in stop.split():
+                while process.poll() is None:
+                    # What vanishes meanwhile is no error
+                    if glob.glob(name, root_dir=self.where):
+                        time.sleep(1)  # for what it does right after that
+                        process.send_signal(by)
+                        break
+                    time.sleep(0.2)
             out, log = process.communicate()
         if out.startswith("{"):
             self.document = json.loads(out)
@@ -350,6 +368,11 @@ class Place:
             same &= said == (failure["outcome"], failure["message"], failure["log"])
         if not same:
             raise AssertionError(f"not as the run said: {self.result} {rows}")
+
+    def up(self) -> list[Path]:
+        """The sandboxes that have not ended."""
+        boxes = [box for box in self.where.glob("modal/sb-*") if box.is_dir()]
+        return [box for box in boxes if not (box / "ended").exists()]
 
     def processes(self) -> list[bytes]:
         """The commands that still run here, though they had five seconds to end."""
@@ -404,13 +427,13 @@ class Place:
         """The text without what differs from run to run: times, ids and the order in
         which shards come back."""
         for pattern, plain in (
-            (r"\033\[[\d;]*m", ""),
             (" [\u2022\u2013] ", ", "),
             (re.escape(str(self.where)), "..."),
             (r"/tmp/ptcloud-[^/]+/repo-\w+", ""),
             (r"\b(sb|im|ta)-[0-9a-f]{12}\b", r"\1"),
             (r"(tests|stress)/\d{8}-\d{6}-\w{8}", "run"),
             (r"\b[0-9a-f]{40}\b|(?<=at )[0-9a-f]{7}\b", "<commit>"),
+            (r"(?<=/ci-image:)\S+-(?=<commit>)", "<name>-"),
             (r'"(seconds|cost_usd)": [\d.e-]+', r'"\1": <n>'),
             (r'(?<="started_at": ")[\d-]{10}T[\d:]{8}[+-]\d\d:\d\d', "<time>"),
             (r"(shard[-\" :]+)\d+", r"\1<n>"),
@@ -500,7 +523,6 @@ class TestPtcloud(TestCase):
     def test_directory(self) -> None:
         """A directory with every way for a test, a file and a process to end."""
         place = self.place(FILES)
-        place.env["LOCAL_OLD_SDK"] = "1"  # which limits containers by another call
         self.assertExpectedInline(
             place.ptcloud("test", "test/"),
             """\
@@ -513,6 +535,7 @@ Traceback (most recent call last):
     import no_such_module
 ModuleNotFoundError: No module named 'no_such_module'
 info left out 1 file that run_test.py doesn't run on a CPU container
+info plan: 26 tests, 5 shards, up to 2 containers, ~<t>, ~$<n>
 error failed: test/nn/test_crash.py::TestCrash::test_crash
 error   exit code -11 (SIGSEGV)
 error failed: test/nn/test_fails.py::TestFails::test_fails
@@ -574,6 +597,7 @@ exit 1
 $ ptcloud test test/test_device.py::TestDeviceCPU::test_dev_cpu test/test_device.py::TestDeviceCPU::test_other_cpu test/nn/test_flaky.py::TestFlaky::test_flaky test/test_fine.py::TestFine::test_pass test/test_fine.py::TestFine::test_absent test/test_many.py::test_many
 warn building cold pytorch: no build image for this build config
 info builder: saving the build image
+info plan: 7 tests, 4 shards, up to 4 containers, ~<t>, ~$<n>
 error missing: test/test_fine.py::TestFine::test_absent
 error   no test has this name
 warn flaky: test/nn/test_flaky.py::TestFlaky::test_flaky
@@ -739,6 +763,7 @@ def pytest_runtestloop(): end("before its tests")"""
 $ ptcloud test --list test/test_fine.py::TestFine test/nn/test_serial.py
 warn building cold pytorch: no build image for this build config
 info builder: saving the build image
+info plan: 6 tests, 2 shards, up to 2 containers, ~<t>, ~$<n>
 tests: 6
 estimate: {"seconds": <n>, "cost_usd": <n>, "containers": 2}
 shards: {"seconds": <n>, "pool": "pool", "collected": true, "tests": ["test/test_fine.py::TestFine::test_named_a::b", "test/test_fine.py::TestFine::test_named_plain", "test/test_fine.py::TestFine::test_pass", "test/test_fine.py::TestFine::test_xfail", "test/nn/test_serial.py::TestSerial::test_shared"]}
@@ -747,6 +772,7 @@ exit 0
 """,
         )
         self.assertEqual(place.document["modal"], "https://modal.example/ap-1")
+        self.assertEqual(place.document["estimate"]["cost_usd"], 0.01)
         names = f"{fine}::TestFine::test_pass", f"{fine}::TestFine::test_absent"
         names += ("test/nn/test_silent.py::TestSilent::test_pass",)
         said = place.ptcloud(
@@ -783,9 +809,26 @@ shards: {"seconds": <n>, "pool": "pool", "collected": true, "tests": ["test/test
 exit 0
 """,
         )
+        # Where no test is left it ends as pytest does, whether it lists them or runs them
         often = "test/test_many.py::test_many[2]"
-        place.ptcloud("test", "--list", "--no-periodic", often)
-        self.assertEqual(place.document["tests"], 0)
+        said = place.ptcloud("test", "--list", "--no-periodic", often)
+        said += place.ptcloud("test", fine, "--", "-k", "no_such")
+        self.assertExpectedInline(
+            said,
+            """\
+$ ptcloud test --list --no-periodic test/test_many.py::test_many[2]
+info not building pytorch: no changes since last build
+info found 0 tests in 1 file
+exit_code: 5
+estimate: {"seconds": <n>, "cost_usd": <n>, "containers": 0}
+exit 5
+$ ptcloud test test/test_fine.py -- -k no_such
+info not building pytorch: no changes since last build
+info found 0 tests in 1 file
+exit_code: 5
+exit 5
+""",
+        )
         # Your arguments can make pytest name the file's tests otherwise, or list others,
         # but a test more changes nothing. And a hook can end it early, as if all were well
         early, other = "test/early/test_early.py", "--pytest-single-test=test_many.py"
@@ -812,6 +855,7 @@ Traceback (most recent call last):
   File ".../modal/ta/pytorch/test/nn/test_import.py", line 1, in <module>
     import no_such_module
 ModuleNotFoundError: No module named 'no_such_module'
+info plan: 10 tests, 4 shards, up to 2 containers, ~<t>, ~$<n>
 exit_code: 1
 tests: 10
 estimate: {"seconds": <n>, "cost_usd": <n>, "containers": 2}
@@ -829,7 +873,7 @@ exit 1
         half = script("TestHalf", "def test_a(self): pass", f"class TestBad:{unused}")
         place.write("test/test_half.py", f"import pytest\n{half}")
         for path, *wrong in ((fine, "--max-fail=1"), ("test/test_half.py",)):
-            said = place.ptcloud("test", "--list", path, "--", "--subprocess", *wrong)
+            said = place.ptcloud("test", path, "--", "--subprocess", *wrong)
             self.assertIn("\nexit 1\n", said)
 
     def test_worktree(self) -> None:
@@ -853,6 +897,7 @@ exit 1
 $ ptcloud run bash -c cat test/note.txt; ls test/test_fine.py; exit 3
 warn building cold pytorch: no build image for this build config
 info builder: saving the build image
+info starting CPU sandbox
 info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 old
 test/test_fine.py
@@ -910,19 +955,16 @@ exit 3
 $ ptcloud run true
 info not building pytorch: build not affected by 2 changed files
 warn warm sandbox sb is busy
+info starting CPU sandbox
 info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 exit 0
 """,
             )
 
-        def up() -> list[Path]:
-            boxes = [box for box in place.where.glob("modal/sb-*") if box.is_dir()]
-            return [box for box in boxes if not (box / "ended").exists()]
-
-        (warm,) = up()
+        (warm,) = place.up()
         shutil.rmtree(warm)  # Modal doesn't know it any more
         self.assertIn("CPU (new)", place.ptcloud("run", "true"))
-        (warm,) = up()
+        (warm,) = place.up()
         (warm / "ended").touch()
         self.assertIn("--list-warm\n[]\nexit 0", place.ptcloud("run", "--list-warm"))
         self.assertIn("CPU (new)", place.ptcloud("run", "true"))
@@ -957,12 +999,13 @@ $ ptcloud run cat ../../torch/csrc/built.cpp
 info including 1 untracked file(s): test/nn/test_new.py
 info building pytorch: build affected by torch/csrc/built.cpp
 info builder: saving the build image
+info starting CPU sandbox
 info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 int changed;
 exit 0
 """,
         )
-        self.assertEqual(len(up()), 1)  # the one with the older build has ended
+        self.assertEqual(len(place.up()), 1)  # the one with the older build has ended
         (home,) = place.where.glob("tmp/ptcloud-*/*")  # with nothing that was temporary
         kept = ["builds", "lock", "sandboxes", "tests"]
         self.assertEqual(sorted(path.name for path in home.iterdir()), kept)
@@ -977,7 +1020,7 @@ exit 0
         self.assertExpectedInline(
             (place.where / "modal/asked").read_text(),
             """\
-sandbox cpu=(8, 64) memory=(32768, 344064) tags={'user': 'someone'} timeout=14400
+sandbox cpu=(8, 64) idle_timeout=1800 memory=(32768, 344064) tags={'user': 'someone'} timeout=14400
 sandbox cpu=8 idle_timeout=300 memory=65536 tags={'user': 'someone'} timeout=86400
 sandbox cpu=8 idle_timeout=300 memory=65536 tags={'user': 'someone'} timeout=86400
 sandbox cpu=8 idle_timeout=300 memory=65536 tags={'user': 'someone'} timeout=86400
@@ -985,7 +1028,7 @@ sandbox cpu=8 idle_timeout=300 memory=65536 tags={'user': 'someone'} timeout=864
 class cpu=8 memory=32768 scaledown_window=15 timeout=3000
 class cpu=8 memory=32768 scaledown_window=15 timeout=3000
 app name=ptcloud-pytorch-test tags={'user': 'someone'}
-sandbox cpu=(4, 64) memory=(8192, 344064) tags={'user': 'someone'} timeout=14400
+sandbox cpu=(4, 64) idle_timeout=1800 memory=(8192, 344064) tags={'user': 'someone'} timeout=14400
 sandbox cpu=8 idle_timeout=300 memory=65536 tags={'user': 'someone'} timeout=86400
 """,
         )
@@ -1012,8 +1055,22 @@ sandbox cpu=8 idle_timeout=300 memory=65536 tags={'user': 'someone'} timeout=864
         ]
         place.git("remote", "set-url", "origin", "https://github.com/me/pytorch")
         said.append(place.ptcloud("run", "true"))
+        alias = "git@github.com-work:pytorch/pytorch.git"
+        place.git("remote", "add", "upstream", alias)
+        said.append(place.ptcloud("run", "true"))
+        place.git("update-ref", "refs/remotes/upstream/main", "HEAD")
+        said.append(
+            place.ptcloud(
+                "--log-level", "error", "run", "true", LOCAL_VERSION="1.10.0.dev3"
+            )
+        )
         place.write("test/.env", "secret\n")
         said.append(place.ptcloud("run", "true"))
+        # Without Modal's SDK, or with an older one, it says so before it imports the rest
+        for sdk in ("raise ImportError('no modal')", "__version__ = '1.7.0'"):
+            place.write("../sdk/modal.py", sdk)
+            path = f"{place.where}/sdk:{place.root}"
+            said.append(place.ptcloud("--help", PYTHONPATH=path))
         self.assertExpectedInline(
             "".join(said),
             """\
@@ -1029,13 +1086,13 @@ $ ptcloud test test/test_small.py::
 error test/test_small.py:: names no test after '::'
 exit 1
 $ ptcloud test -e PYTORCH_COLLECT_EXPECT=1 test/test_small.py
-error ptcloud test can't run with PYTORCH_COLLECT_EXPECT=1: a failing test would pass, as the new expectation
+error ptcloud test can't run with PYTORCH_COLLECT_EXPECT=1: a failing test would pass, as the new expectation; use `python -m tools.ptcloud run env PYTORCH_COLLECT_EXPECT=1 ...`
 exit 1
 $ ptcloud test -e PYTORCH_COMPARE_XLA=0 test/test_small.py
-error ptcloud test can't run with PYTORCH_COMPARE_XLA=0: test_meta.py would compare with its file and run no test
+error ptcloud test can't run with PYTORCH_COMPARE_XLA=0: test_meta.py would compare with its file and run no test; use `python -m tools.ptcloud run env PYTORCH_COMPARE_XLA=0 ...`
 exit 1
 $ ptcloud test -e OMP_NUM_THREADS=1 test/test_small.py
-error ptcloud test manages OMP_NUM_THREADS itself; use `ptcloud run env OMP_NUM_THREADS=1 pytest ...`
+error ptcloud test manages OMP_NUM_THREADS itself; use `python -m tools.ptcloud run env OMP_NUM_THREADS=1 pytest ...`
 exit 1
 $ ptcloud --build-cuda 1.0 run true
 error no CI image for --build-cuda 1.0 at <commit>, which has <versions>
@@ -1054,9 +1111,21 @@ $ ptcloud --log-level error --gpu T4 run true
 exit 0
 $ ptcloud run true
 error no git remote points at github.com/pytorch/pytorch
+error add it: git remote add upstream https://github.com/pytorch/pytorch.git && git fetch upstream main
 exit 1
 $ ptcloud run true
+error your clone has no upstream/main yet: git fetch upstream main:refs/remotes/upstream/main
+exit 1
+$ ptcloud --log-level error run true
+exit 0
+$ ptcloud run true
 error refusing to sync untracked secret file(s) to Modal: test/.env (remove them or add them to .gitignore)
+exit 1
+$ ptcloud --help
+error ptcloud requires modal>=1.7.1 (no modal); install with: pip install 'modal>=1.7.1'
+exit 1
+$ ptcloud --help
+error ptcloud requires modal>=1.7.1 (found 1.7.0); install with: pip install 'modal>=1.7.1'
 exit 1
 """,
         )
@@ -1131,6 +1200,9 @@ if "--collect-only" in sys.argv:
         self.assertLess(alone + 1, estimate("--python-version", own, *lists, named))
         self.assertEqual(alone, estimate("--python-version", other, *lists, named))
         self.assertEqual(len([*place.where.glob(logs)]), 2)
+        # Another Modal workspace has its own build, and goes by the same times
+        self.assertLess(alone + 1, estimate(*lists, named, LOCAL_WORKSPACE="other"))
+        self.assertEqual(len([*place.where.glob(logs)]), 3)
         # A run of a class adds nothing, nor does one with any pytest argument
         for some in ([f"{small}::TestSmall"], [small, "--", "--tb=short"]):
             place.ptcloud(*gpu, "test", *some)
@@ -1159,6 +1231,7 @@ warn building cold pytorch: no build image for this build config
 info builder: saving the build image
 info env: PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda
                             PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=GENERIC
+info plan: 5 tests, 2 shards, up to 2 containers, ~<t>, ~$<n>
 error failed: test/nn/test_hang.py::TestHang::test_hang
 error   timed out after 45s
 error failed: test/test_late.py::TestLate::test_crash
@@ -1238,6 +1311,7 @@ exit 1
 $ ptcloud test test/test_gone.py::TestGone::test_gone test/test_small.py::TestSmall::test_a
 warn building cold pytorch: no build image for this build config
 info builder: saving the build image
+info plan: 2 tests, 2 shards, up to 2 containers, ~<t>, ~$<n>
 error Modal lost a shard: Error('the container died')
 info ~$<n> for 2 tests in <t>:
                        1 passed, 1 NOT RUN
@@ -1320,6 +1394,7 @@ exit 0
 $ ptcloud test test/test_long.py::TestLong::test_long test/test_small.py
 warn building cold pytorch: no build image for this build config
 info builder: saving the build image
+info plan: 3 tests, 2 shards, up to 2 containers, ~<t>, ~$<n>
 warn stopped by Ctrl-C: 1 of 3 tests did not run
 info ~$<n> for 2 tests in <t>:
                        2 passed
@@ -1337,6 +1412,107 @@ exit 130
         said = place.ptcloud("run", *waits, stop="modal/sb-*/root/pytorch/began")
         self.assertIn("\nstopped\n", said)
         self.assertEqual(place.processes(), [])
+        self.assertEqual(len(place.up()), 1)
+        # A second one ends a command that goes on, with its sandbox
+        ignores = "trap 'touch again' INT; touch anew; while :; do sleep 1; done"
+        both = "modal/sb-*/root/pytorch/anew modal/sb-*/root/pytorch/again"
+        self.assertExpectedInline(
+            place.ptcloud("run", "bash", "-c", ignores, stop=both),
+            """\
+$ ptcloud run bash -c trap 'touch again' INT; touch anew; while :; do sleep 1; done
+info not building pytorch: no changes since last build
+info CPU (warm), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
+warn interrupting command (press Ctrl-C again to terminate sandbox)
+exit 130
+""",
+        )
+        self.assertEqual((place.up(), place.processes()), ([], []))
+        self.assertEqual([*place.where.glob("tmp/*/*/sandboxes/*.json")], [])
+
+    def test_killed(self) -> None:
+        """SIGTERM ends what ptcloud has on Modal: a builder, a sandbox with a command that
+        takes no Ctrl-C, and the containers of tests."""
+        place = self.place({"test/test_long.py": LONG})
+        ignores = "trap '' INT; touch began; while :; do sleep 1; done"
+        builds, said = {"LOCAL_BUILD": "touch ../../../building; sleep 60"}, []
+        named = [
+            "test",
+            "test/test_long.py::TestLong::test_a",
+            "test/test_long.py::TestLong::test_long",
+        ]
+        for stop, args, env in (
+            ("modal/building", ["run", "true"], builds),
+            ("modal/sb-*/root/pytorch/began", ["run", "bash", "-c", ignores], {}),
+            ("modal/ta-*/pytorch/test/began", named, {}),
+        ):
+            said.append(place.ptcloud(*args, stop=stop, by=signal.SIGTERM, **env))
+            self.assertEqual((place.up(), place.processes()), ([], []), stop)
+        self.assertExpectedInline(
+            "".join(said),
+            """\
+$ ptcloud run true
+warn building cold pytorch: no build image for this build config
+exit 143
+$ ptcloud run bash -c trap '' INT; touch began; while :; do sleep 1; done
+warn building cold pytorch: no build image for this build config
+info builder: saving the build image
+info starting CPU sandbox
+info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
+exit 143
+$ ptcloud test test/test_long.py::TestLong::test_a test/test_long.py::TestLong::test_long
+info not building pytorch: no changes since last build
+exit 143
+""",
+        )
+
+    def test_runner(self) -> None:
+        """Files that you delete are deleted in the runner, however many they are. A closed
+        stdout pipe (as with `| head` or `| tee` + Ctrl-C) keeps the warm sandbox."""
+        many = {f"test/many/{n:0100}.txt": "" for n in range(700)}  # 80 KB of paths
+        place = self.place({"test/test_small.py": SMALL, **many})
+        place.ptcloud("run", "true")
+        shutil.rmtree(place.root / "test/many")
+        place.write("test/note.txt", "new\n")
+        counts = "find test/many -type f | wc -l; cat test/note.txt"
+        said = place.ptcloud("run", "bash", "-c", counts)
+        self.assertRegex(said, r"\(warm\).*\n0\nnew\nexit 0\n$")
+        (box,) = place.up()  # nor are ptcloud's own files left there
+        self.assertEqual([*Path(f"{box}/root{place.env['TMPDIR']}").glob("tmp*")], [])
+        pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+        trapped = "trap 'echo after; exit 0' INT; echo ready; sleep 60"
+        for script_cmd, first, send_int in (
+            ("touch kept.tmp && yes line", "line\n", False),
+            (trapped, "ready\n", True),
+        ):
+            cmd = [sys.executable, "-m", "tools.ptcloud", "run", "bash", "-c"]
+            cmd.append(script_cmd)
+            with subprocess.Popen(cmd, cwd=place.root, env=place.env, **pipes) as pipe:
+                if pipe.stdout is None or pipe.stderr is None:
+                    raise AssertionError("expected piped stdout and stderr")
+                self.assertEqual(pipe.stdout.readline(), first)
+                pipe.stdout.close()
+                if send_int:
+                    pipe.send_signal(signal.SIGINT)
+                pipe.wait(timeout=30)
+                self.assertNotIn("Traceback", pipe.stderr.read())
+            self.assertEqual(place.up(), [box])
+        warm = place.ptcloud("run", "test", "-f", "kept.tmp")
+        self.assertRegex(warm, r"\(warm\).*\nexit 0\n$")
+        # Short output piped to a closed reader exits 141 without a BrokenPipeError note
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
+        try:
+            closed = subprocess.run(
+                [sys.executable, "-m", "tools.ptcloud", "run", "--list-warm"],
+                cwd=place.root,
+                env=place.env,
+                stdout=w_fd,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        finally:
+            os.close(w_fd)
+        self.assertEqual((closed.returncode, closed.stderr), (141, ""))
 
     def test_builds(self) -> None:
         """What a build starts from: the last one, or CI's image."""
@@ -1349,15 +1525,20 @@ exit 130
             """The worktree's build, made so many days older."""
             [path] = place.where.glob("tmp/*/*/builds/*.json.gz")
             record = json.loads(gzip.decompress(path.read_bytes()))
-            record["taken"] -= 24 * 3600 * days
+            record["started"] -= 24 * 3600 * days
             path.write_bytes(gzip.compress(json.dumps(record).encode()))
             return record
 
         said = ["The first\n", place.ptcloud("run", "true")]
-        self.assertTrue(older(days=26)["base"].startswith(build.REGISTRY))
-        said += ["26 days later\n", place.ptcloud("run", "true")]
-        older(days=31)
-        said += ["31 days later\n", place.ptcloud("run", "true")]
+        first = older(days=24)
+        self.assertTrue(first["base"].startswith(build.REGISTRY))
+        place.write(built, "int later;")
+        said += ["24 days later\n", place.ptcloud("run", "true")]
+        # This image is new, but its lineage is as old as before
+        second = older(days=1)
+        self.assertEqual(first["started"] - second["started"], 24 * 3600)
+        self.assertNotEqual(second["image_id"], first["image_id"])
+        said += ["25 days later\n", place.ptcloud("run", "true")]
         # One that fails runs nothing, and the next starts from the last that did not
         place.write(built, "int wrong")
         wrong = place.ptcloud("run", "true", LOCAL_BUILD="echo no such type; false")
@@ -1384,53 +1565,130 @@ The first
 $ ptcloud run true
 warn building cold pytorch: no build image for this build config
 info builder: saving the build image
+info starting CPU sandbox
 info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 exit 0
-26 days later
+24 days later
 $ ptcloud run true
-info building pytorch: renewing 26-day-old image before it expires
+info building pytorch: build affected by torch/csrc/built.cpp
 info builder: saving the build image
+info starting CPU sandbox
 info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 exit 0
-31 days later
+25 days later
 $ ptcloud run true
-warn building cold pytorch: last build image expired
+warn building cold pytorch: last cold build was 25 days ago
 info builder: saving the build image
+info starting CPU sandbox
 info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 exit 0
 Mended
 $ ptcloud run true
 info building pytorch: build affected by torch/csrc/built.cpp
 info builder: saving the build image
+info starting CPU sandbox
 info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 exit 0
 Forced
 $ ptcloud --build-force run true
-info building pytorch: forced by --build-force
+warn building cold pytorch: forced by --build-force
 info builder: saving the build image
+info starting CPU sandbox
 info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 exit 0
 With a build variable
 $ ptcloud --build-env BUILD_NO_SUCH_THING=1 run true
 warn building cold pytorch: no build image for this build config
 info builder: saving the build image
+info starting CPU sandbox
 info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 exit 0
 For a GPU
 $ ptcloud --gpu L4 --build-env USE_MKL=0 run true
 warn building cold pytorch: no build image for this build config
 info builder: saving the build image
+info starting L4 sandbox
 info L4 (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 exit 0
 With another recipe
 $ ptcloud run true
 warn building cold pytorch: no build image for this build config
 info builder: saving the build image
+info starting CPU sandbox
 info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
 exit 0
 """,
         )
-        self.assertIn("gpu=L4", (place.where / "modal/asked").read_text())
+        asked = (place.where / "modal/asked").read_text()
+        self.assertIn("gpu=L4", asked)
+        # A builder gets 4 cores if it starts from the last build, and 8 for a cold one
+        cores = re.findall(r"cpu=\((\d), 64\)", asked)
+        self.assertEqual("".join(cores), "848448888")
+
+    def test_missing_images(self) -> None:
+        """What to do when Modal has no image to start from: CI has yet to push it, or the
+        last build's is gone."""
+        built = "torch/csrc/built.cpp"
+        place = self.place({built: "int a;", **dict.fromkeys(BENCHMARK, SMALL)})
+        said = [place.ptcloud("run", "true", LOCAL_NOT_PUSHED="1")]
+        place.ptcloud("run", "true")
+        (image,) = place.where.glob("modal/im-*")
+        shutil.rmtree(image)
+        other = "--cpu", "4"  # than the warm sandbox has
+        said += [
+            place.ptcloud(*other, "run", "true"),
+            place.ptcloud("test", BENCHMARK[0]),
+            place.ptcloud(*other, "stress"),
+        ]
+        place.write(built, "int other;")
+        said += [place.ptcloud("run", "true")]
+        said += [place.ptcloud("--build-force", "run", "true")]
+        said += [place.ptcloud("run", "true")]
+        self.assertExpectedInline(
+            "".join(said),
+            """\
+$ ptcloud run true
+warn building cold pytorch: no build image for this build config
+error Image build for im-1 failed with the exception: ...
+error if CI has yet to push ghcr.io/pytorch/trusted/ci-image:<name>-<commit>, wait for its docker-builds workflow or rebase onto viable/strict
+exit 1
+$ ptcloud --cpu 4 run true
+info not building pytorch: no changes since last build
+info starting CPU sandbox
+error Image im not found
+error the build image is gone: pass --build-force to build a new one
+exit 1
+$ ptcloud test test/test_binary_ufuncs.py
+info not building pytorch: no changes since last build
+error Image im not found
+error the build image is gone: pass --build-force to build a new one
+exit 1
+$ ptcloud --cpu 4 stress
+warn using fallback estimates for missing CI file times on CPU
+info testing cold on: CPU
+error stress CPU cold failed: Image im not found
+error the build image is gone: pass --build-force to build a new one
+error stress did not collect tests in test_binary_ufuncs, test_maskedtensor, test_stateless_rng, test_sort_and_select, test_shape_ops, functorch/test_eager_transforms, nn/test_load_state_dict, nn/test_module_hooks
+error dropping CPU from stress
+info stress report .../run/report.json
+exit 1
+$ ptcloud run true
+info building pytorch: build affected by torch/csrc/built.cpp
+error Image im not found
+error the build image is gone: pass --build-force to build a new one
+exit 1
+$ ptcloud --build-force run true
+warn building cold pytorch: forced by --build-force
+info builder: saving the build image
+info starting CPU sandbox
+info CPU (new), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
+exit 0
+$ ptcloud run true
+info not building pytorch: no changes since last build
+info CPU (warm), 8 cores, 64 GiB, $<n>/h, Shell: modal shell sb
+exit 0
+""",
+        )
 
     def test_stress(self) -> None:
         """The benchmark runs its files cold and then warm, on both machines."""

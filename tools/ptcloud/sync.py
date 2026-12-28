@@ -36,6 +36,14 @@ SECRET_NAMES = frozenset(
     }
 )
 SECRET_EXTS = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx")
+# A remote's URL: github.com, or an SSH host alias of it such as github.com-work
+UPSTREAM = re.compile(
+    r"^(?:(?:https?|git)://(?:[^/@]+@)?github\.com(?::\d+)?/"
+    r"|ssh://(?:[^/@]+@)?(?:\w+\.)?github(?:\.com)?(?:[-_][^:/.\s]*)?(?::\d+)?/"
+    r"|(?:[^/@:]+@)?(?:\w+\.)?github(?:\.com)?(?:[-_][^:/.\s]*)?:)"
+    r"pytorch/pytorch(?:\.git)?/?$",
+    re.IGNORECASE,
+)
 
 
 def is_secret_path(path: str) -> bool:
@@ -54,7 +62,7 @@ def snapshot_tree() -> str:
     HEAD, the index or the stash."""
     index = git("rev-parse", "--git-path", "index")
     with tempfile.NamedTemporaryFile() as scratch:
-        shutil.copyfile(index, scratch.name)  # keeps stat data: only edits get hashed
+        shutil.copy2(index, scratch.name)  # keeps mtime too: avoids racy-git misses
         env = {**os.environ, "GIT_INDEX_FILE": scratch.name}
         # git add --all on its own runs git status in every submodule to see if it is
         # dirty, which takes seconds; ls-files finds the changed paths without that
@@ -124,9 +132,18 @@ def has_commit(commit: str) -> bool:
 
 def merge_base(commit: str) -> str:
     """Where the commit left pytorch/pytorch's main, as your clone last fetched it."""
-    for remote in git("remote").split():
-        url = git("remote", "get-url", remote)
-        if re.search(r"github\.com[:/]pytorch/pytorch(\.git)?$", url):
+    urls = {name: git("remote", "get-url", name) for name in git("remote").split()}
+    remotes = [name for name, url in urls.items() if UPSTREAM.search(url)]
+    for remote in remotes:
+        if has_commit(f"{remote}/main"):
             return git("merge-base", commit, f"{remote}/main")
-    log.error("no git remote points at github.com/pytorch/pytorch")
+    if remotes:
+        main = f"{remotes[0]}/main"
+        # A clone of a single branch only keeps another if it is told where
+        fetch = f"git fetch {remotes[0]} main:refs/remotes/{main}"
+        log.error("your clone has no %s yet: %s", main, fetch)
+    else:
+        log.error("no git remote points at github.com/pytorch/pytorch")
+        url = "https://github.com/pytorch/pytorch.git"
+        log.error("add it: git remote add upstream %s && git fetch upstream main", url)
     sys.exit(1)

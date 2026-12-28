@@ -20,7 +20,7 @@ from typing import NamedTuple, TextIO
 import modal
 
 from tools.ptcloud import lineage, recipe, sync
-from tools.ptcloud.common import count, git, ptcloud_dir, user_tag
+from tools.ptcloud.common import count, git, Killed, ptcloud_dir, user_tag
 from tools.ptcloud.logger import detail_level, log, VERBATIM
 from tools.ptcloud.run import build_arch, check_archs, hourly_rate, MAX_GIB, Resources
 
@@ -56,6 +56,7 @@ INCR_CORES = 4
 INCR_GIB = 8
 BUILDER_TIMEOUT = 4 * 3600  # caps a stuck cold build
 SNAPSHOT_TIMEOUT = 30 * 60
+BUILDER_IDLE = SNAPSHOT_TIMEOUT  # caps a killed ptcloud's builder, never a snapshot
 # Shared across every builder in the workspace, at recipe.CACHE_MOUNT
 CACHE_VOLUME = "ptcloud-pytorch-ccache"
 
@@ -88,9 +89,12 @@ def locked(root: Path) -> Iterator[Path]:
     """For the block, one sync and build at a time per worktree. It gets a directory for
     their scratch files, which is deleted after it."""
     with (root / "lock").open("w") as lock:
+        busy = False
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            busy = True
+        if busy:  # outside except, so killable() can still interrupt the wait
             log.info("waiting for another ptcloud run in this worktree")
             fcntl.flock(lock, fcntl.LOCK_EX)
         with tempfile.TemporaryDirectory(dir=root) as scratch:
@@ -230,6 +234,7 @@ def build(
         cpu=(cores, ceiling),
         memory=(gib * 1024, MAX_GIB * 1024),
         timeout=BUILDER_TIMEOUT,
+        idle_timeout=BUILDER_IDLE,
         volumes={recipe.CACHE_MOUNT: cache},
         tags=user_tag(),
     )
@@ -260,11 +265,13 @@ def build(
         # After the image is taken: nothing that this runs can end up in it
         cpu_used, peak_gib = _read_vm_stats(builder)
     finally:
-        # Save the cache's new entries, also of a build that failed; nest terminate so a
-        # second Ctrl-C during sync still shuts down the builder
+        # Save the cache's new entries, also of a build that failed, but not once killed:
+        # a SIGKILL may follow. Nest terminate so a second Ctrl-C during sync still shuts
+        # down the builder
         try:
-            with contextlib.suppress(Exception):
-                builder.exec("sync", recipe.CACHE_MOUNT).wait()
+            if not isinstance(sys.exception(), Killed):
+                with contextlib.suppress(Exception):
+                    builder.exec("sync", recipe.CACHE_MOUNT).wait()
         finally:
             builder.terminate()
     seconds = time.monotonic() - began
@@ -273,6 +280,7 @@ def build(
 
 
 def image_for(
+    workspace: str | None,
     commit: str,
     scratch: Path,
     ci: CI,
@@ -288,17 +296,21 @@ def image_for(
     # What sets a toolchain apart, wherever its image is pulled from
     named = f"{ci_image.name}+python{python}"
     times_key = lineage.key(named, config)
-    key = lineage.key(f"{ci.registry}:{named}", config, recipe.DIGEST)
+    # No other Modal workspace has this one's build images
+    key = lineage.key(f"{workspace}:{ci.registry}:{named}", config, recipe.DIGEST)
     record = ptcloud_dir("builds") / f"{key}.json.gz"
     last = lineage.read(record)
-    age = time.time() - last.taken if last else 0
+    now = time.time()
     head = git("rev-parse", f"{commit}^")  # the snapshot's parent
     log.debug("snapshot %.7s on HEAD %.7s", commit, head)
     why, changes = "", None
     if last is None:
         why = "no build image for this build config"
-    elif age >= lineage.EXPIRES_AFTER:
-        why = "last build image expired"
+    elif force:
+        why = "forced by --build-force"
+    elif now - last.started >= lineage.RENEW_AFTER:
+        days = int((now - last.started) // (24 * 3600))
+        why = f"last cold build was {days} days ago"
     elif not sync.has_commit(last.commit):  # only the last commit sent has a ref
         why = "git pruned the commit of the last build"
     if last is None or why:
@@ -307,37 +319,37 @@ def image_for(
         tree = git("rev-parse", f"{ci.base}:.ci/docker")
         told = ci.registry, ci_image.name, ci_image.python, python, tree
         start, ref = recipe.toolchain(*told, ci.root / ".ci/docker")
-        since = ci.base
+        since, started = ci.base, now
     else:
         # In use: cleaners of /tmp delete files by when they were last written
         record.touch()
         changes = sync.diff(last.commit, commit)
         used = lineage.read_by_build(changes, last.inputs, config)
-        if used:
-            more = f" and {len(used) - 1} more" if len(used) > 1 else ""
-            reason = f"build affected by {used[0]}{more}"
-        elif age > lineage.RENEW_AFTER:
-            days = int(age // (24 * 3600))
-            reason = f"renewing {days}-day-old image before it expires"
-        elif force:
-            reason = "forced by --build-force"
-        else:
+        if not used:
             some = count(len(changes), "changed file")
             reason = f"build not affected by {some}"
             reason = reason if changes else "no changes since last build"
             log.log(detail_level.get(), "not building pytorch: %s", reason)
             return last, Usage(), times_key
-        log.info("building pytorch: %s", reason)
-        start, since, ref = modal.Image.from_id(last.image_id), last.commit, last.base
+        more = f" and {len(used) - 1} more" if len(used) > 1 else ""
+        log.info("building pytorch: build affected by %s%s", used[0], more)
+        start, ref = modal.Image.from_id(last.image_id), last.base
+        since, started = last.commit, last.started
 
     sent, bundle = sync.bundle(commit, since, scratch)
     with open(record.with_name(f"{key}.log"), "w") as output:
         # Which build it is: its name is a hash
         settings = [f"{name}={value}" for name, value in config.items()]
         print(named, *settings, file=output, flush=True)
-        image_id, usage, inputs = build(start, bundle, config, output, changes)
+        try:
+            image_id, usage, inputs = build(start, bundle, config, output, changes)
+        except modal.exception.ImageBuildError as error:  # only a cold build has layers
+            log.error("%s", error)
+            wait = "wait for its docker-builds workflow or rebase onto viable/strict"
+            log.error("if CI has yet to push %s, %s", ref, wait)
+            sys.exit(1)
     # The record follows its image: a build that fails leaves the last one whole
-    built = lineage.Build(image_id, sent, time.time(), inputs, ref)
+    built = lineage.Build(image_id, sent, started, inputs, ref)
     # You may have deleted its directory meanwhile
     lineage.write(ptcloud_dir("builds") / record.name, built)
     log.debug("saved build image %s", image_id)
@@ -346,6 +358,7 @@ def image_for(
 
 def images(
     options: argparse.Namespace,
+    workspace: str | None,
     commit: str,
     scratch: Path,
     targets: Iterable[Resources],
@@ -375,8 +388,17 @@ def images(
             if config.get("USE_CUDA") != "0" and "TORCH_CUDA_ARCH_LIST" in config:
                 check_archs(gpu, config["TORCH_CUDA_ARCH_LIST"])
         configs.append(config)
-    told = commit, scratch, ci, cuda, python
+    told = workspace, commit, scratch, ci, cuda, python
     return (image_for(*told, config, options.build_force) for config in configs)
+
+
+def hint(error: modal.exception.Error) -> None:
+    """Say what to do if the error is that Modal lacks a build image: ptcloud asks for no
+    other image by its id."""
+    # NOT_FOUND and FAILED_PRECONDITION in its SDK's terms: Modal's servers use both
+    unknown = modal.exception.NotFoundError, modal.exception.ConflictError
+    if isinstance(error, unknown) and re.search(r"\bim-\w", str(error)):
+        log.error("the build image is gone: pass --build-force to build a new one")
 
 
 def cost(usage: Usage, rates: Mapping[str, Decimal]) -> Decimal:

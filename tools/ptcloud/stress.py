@@ -199,6 +199,7 @@ def _measure(
                 )
             except modal.exception.Error as error:
                 log.error("stress %s %s failed: %s", name, phase, error)
+                build.hint(error)
                 code = 1
             finally:
                 trial.app = None
@@ -316,7 +317,8 @@ def benchmark(options: argparse.Namespace) -> int:
     selected = [test.resources(gpu, options.cpu, options.memory) for gpu in gpus]
     defaults = {r: test.default_env({}, r.gpu, []) for r in selected}
     chosen = {r: test.resolve(paths, defaults[r]) for r in selected}
-    rates = modal.Workspace.from_context().billing.rates()
+    ws = modal.Workspace.from_context()
+    rates = ws.billing.rates()  # ws has no name until this asks Modal
     targets = {r: run.hourly_rate(r, rates, kind="") for r in selected}
     # What a builder costs at most, for a build that is interrupted
     burst = run.Resources(None, MAX_JOBS, run.MAX_GIB * 1024)
@@ -349,7 +351,7 @@ def benchmark(options: argparse.Namespace) -> int:
             commit = sync.snapshot_tree()
             report["head"] = common.git("rev-parse", "HEAD")
             report["tree"] = common.git("rev-parse", f"{commit}^{{tree}}")
-            images = build.images(options, commit, scratch, targets)
+            images = build.images(options, ws.name, commit, scratch, targets)
             for resources, rate in targets.items():
                 name = resources.gpu or "CPU"
                 log.debug("stress preparing %s", name)

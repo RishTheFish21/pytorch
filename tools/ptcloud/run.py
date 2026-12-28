@@ -4,9 +4,13 @@ the files that changed."""
 
 import fcntl
 import json
+import os
 import re
+import shlex
+import signal
 import sys
 import tempfile
+import time
 from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
@@ -30,6 +34,8 @@ IDLE_BUDGET = Decimal("2.50")
 MAX_CORES = 64
 MAX_GIB = 336
 MAX_SECONDS = 24 * 3600
+COMMAND_TIMEOUT = 4 * 3600  # caps a stuck command
+TIMED_OUT = 124  # ptcloud's exit code then, as timeout(1) has it
 # A runner's resources unless --cpu and --memory say otherwise: CORES_PER_GPU per
 # GPU, or as many without one, with MIB_PER_CORE of memory each
 CORES_PER_GPU = 8
@@ -67,12 +73,6 @@ GPUS = {
     "B200+": GPU((10, 0), 8, "b200", 192),  # B200 or B300
     "B300": GPU((10, 3), 8, "b300", 288),
 }
-# --gpu's choices: a GPU, with :N for N of them, as Modal takes them
-GPU_CHOICES = [
-    name if count == 1 else f"{name}:{count}"
-    for name, gpu in GPUS.items()
-    for count in range(1, gpu.max_count + 1)
-]
 
 
 class Resources(NamedTuple):
@@ -162,6 +162,8 @@ def idle_timeout(rate: Decimal) -> int:
 
 def start(image: Build, resources: Resources, rate: Decimal) -> modal.Sandbox:
     gpu, cpu, memory = resources
+    # Modal can take 21 minutes to find a machine that is free
+    log.info("starting %s sandbox", gpu or "CPU")
     sandbox = modal.Sandbox.create(
         app=modal.App.lookup(APP, create_if_missing=True),
         image=modal.Image.from_id(image.image_id),
@@ -184,12 +186,21 @@ def is_up(sandbox: modal.Sandbox) -> bool:
         return False
 
 
+def recall(saved: Path) -> dict[str, Any]:
+    """What is noted of a warm runner: nothing if there is none, or none any more."""
+    try:
+        return json.loads(saved.read_text())
+    except FileNotFoundError:
+        return {}
+
+
 def list_warm() -> list[dict[str, Any]]:
     """The warm runners that are up, of all your worktrees on this machine, with what Modal
     has measured of their cost so far: nothing yet in the first seconds."""
     listed = []
     for saved in sorted(ptcloud_dir().parent.glob("*/sandboxes/*.json")):
-        noted = json.loads(saved.read_text())
+        if not (noted := recall(saved)):
+            continue
         sandbox = modal.Sandbox.from_id(noted["sandbox"])
         if is_up(sandbox):
             stats = sandbox._experimental_stats()
@@ -226,10 +237,15 @@ def show(sandbox_id: str, reused: bool, resources: Resources, rate: Decimal) -> 
     log.info("%s", facts)
 
 
-def checked(sandbox: modal.Sandbox, *args: str) -> None:
-    process = sandbox.exec(*args, workdir="/pytorch")
+def feed(sandbox: modal.Sandbox, file: str, command: str) -> None:
+    """Run a command in the runner's /pytorch that reads this file of yours. The runner has
+    it at the same path meanwhile."""
+    sandbox.filesystem.copy_from_local(file, file)
+    there = shlex.quote(file)
+    step = f"{command} < {there} && rm {there}"
+    process = sandbox.exec("bash", "-c", step, workdir="/pytorch")
     if process.wait() != 0:
-        log.error("runner: %s failed: %s", args[0], process.stderr.read().strip())
+        log.error("runner: %s failed: %s", command, process.stderr.read().strip())
         sys.exit(1)
 
 
@@ -239,38 +255,63 @@ def sync_files(sandbox: modal.Sandbox, synced: str, commit: str) -> None:
     changes = sync.diff(synced, commit)
     # Deletions first, in case a directory takes a file's place
     if deleted := [path for path, status in changes.items() if status == "D"]:
-        checked(sandbox, "rm", "-f", "--", *deleted)
+        with tempfile.NamedTemporaryFile() as gone:  # as arguments, 64 KiB at most
+            Path(gone.name).write_text("\0".join(deleted))
+            feed(sandbox, gone.name, "xargs -0 -r rm -f --")
     if changed := [path for path, status in changes.items() if status != "D"]:
         with tempfile.NamedTemporaryFile(suffix=".tar") as tar:
             sync.archive(commit, changed, Path(tar.name))
-            sandbox.filesystem.copy_from_local(tar.name, tar.name)  # same path
-            checked(sandbox, "tar", "-xf", tar.name)
+            feed(sandbox, tar.name, "tar -xf -")
 
 
 def execute(sandbox: modal.Sandbox, command: list[str], cwd: str) -> int:
     """Run the command, as given, in the runner's /pytorch/<cwd>, write what it
-    writes to your stdout, and return its exit code."""
+    writes to your stdout, and return its exit code. Exit if it runs out of time."""
     # In its own process group, whose leader notes its pid for Ctrl-C, then becomes the
     # command; -w waits if setsid has to fork. stderr joins stdout, in the order written
     leader = f'echo $$ > {PID_FILE} && exec "$@" 2>&1'
     args = ["setsid", "-w", "bash", "-c", leader, "ptcloud", *command]
-    process = sandbox.exec(*args, workdir=f"/pytorch/{cwd}", text=False)
+    where, began = f"/pytorch/{cwd}", time.monotonic()
+    process = sandbox.exec(*args, workdir=where, text=False, timeout=COMMAND_TIMEOUT)
+    interrupted = False
+
+    def interrupt() -> None:
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            # Like a terminal's Ctrl-C, interrupt the command's process group, which
+            # takes the processes it started too; a warm runner stays up for the next run
+            sandbox.exec("bash", "-c", f'kill -INT -- -"$(cat {PID_FILE})"').wait()
 
     def finish() -> int:
         # Read to the end here: when Modal prints the output itself, what it hasn't
         # printed by the time the exit code arrives is lost
         for part in process.stdout:
-            sys.stdout.buffer.write(part)
-            sys.stdout.buffer.flush()
-        return process.wait()
+            try:
+                sys.stdout.buffer.write(part)
+                sys.stdout.buffer.flush()
+            except BrokenPipeError:  # what read your stdout is done, as head or tee is
+                with open(os.devnull, "wb") as sink:
+                    os.dup2(sink.fileno(), sys.stdout.fileno())
+            else:
+                continue
+            interrupt()
+        code = process.wait()
+        # At the timeout Modal's client says -1, unless it first hears from the worker
+        # that SIGKILL ended the command. No other end has a code below 0
+        killed = code == 128 + signal.SIGKILL
+        if code == -1 or (killed and time.monotonic() - began >= COMMAND_TIMEOUT):
+            hours = COMMAND_TIMEOUT // 3600
+            log.error("%s timed out after %d hours", command[0], hours)
+            sys.exit(TIMED_OUT)
+        return code
 
     try:
         return finish()
     except KeyboardInterrupt:
-        # Like a terminal's Ctrl-C, interrupt the command's process group, which
-        # takes the processes it started too; a warm runner stays up for the next run
-        sandbox.exec("bash", "-c", f'kill -INT -- -"$(cat {PID_FILE})"').wait()
-        return finish()
+        log.warning("interrupting command (press Ctrl-C again to terminate sandbox)")
+    interrupt()  # outside except, so killable() can still interrupt a stuck command
+    return finish()
 
 
 def command(
@@ -292,14 +333,15 @@ def command(
         except BlockingIOError:
             keep = False
         # Of the warm runner: what LISTED names, its build image and the commit it holds
-        noted = json.loads(saved.read_text()) if saved.exists() else {}
+        noted = recall(saved)
         if not keep:
             which = f" {noted['sandbox']}" if noted else ""
             log.warning("warm sandbox%s is busy", which)
         reused = warm(noted, image) if keep and noted else None
+        stays = False  # warm: only after a command that ended by itself
         runner = reused or start(image, resources, rate)
-        show(runner.object_id, reused is not None, resources, rate)
-        try:
+        try:  # at once, as in build.build
+            show(runner.object_id, reused is not None, resources, rate)
             sync_files(runner, noted["commit"] if reused else image.commit, commit)
             if keep:
                 price = round(float(rate), 2)
@@ -310,8 +352,11 @@ def command(
                 fresh.write_text(json.dumps(noted))
                 fresh.replace(saved)
             code = execute(runner, words, cwd)
+            stays = keep
         finally:
-            if not keep:
+            if not stays:
+                if keep:
+                    saved.unlink(missing_ok=True)  # first: no other run may get it
                 runner.terminate()
     log.debug("%s exited %d", words[0], code)
     return code

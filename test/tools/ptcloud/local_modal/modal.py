@@ -27,14 +27,19 @@ from types import SimpleNamespace
 from typing import Any
 
 
+__version__ = os.environ.get("LOCAL_VERSION", "1.7.1")
 UPSTREAM = "https://github.com/pytorch/pytorch.git"
 Error = type("Error", (Exception,), {"__module__": "modal.exception"})
+ConflictError = type("ConflictError", (Error,), {"__module__": "modal.exception"})
+ImageBuildError = type("ImageBuildError", (Error,), {"__module__": "modal.exception"})
 NotFoundError = type("NotFoundError", (Error,), {"__module__": "modal.exception"})
 ResourceExhaustedError = type(
     "ResourceExhaustedError", (Error,), {"__module__": "modal.exception"}
 )
 exception = SimpleNamespace(
+    ConflictError=ConflictError,
     Error=Error,
+    ImageBuildError=ImageBuildError,
     NotFoundError=NotFoundError,
     ResourceExhaustedError=ResourceExhaustedError,
 )
@@ -87,6 +92,13 @@ class Image:
 
     def __getattr__(self, layer: str) -> Any:  # no other layer changes anything here
         return lambda *args, **options: self
+
+    def load(self) -> None:
+        """What Modal does before it starts anything: a missing image shows here."""
+        if self.object_id and not _place(self.object_id).exists():
+            raise NotFoundError(f"Image {self.object_id} not found")
+        if not self.object_id and "LOCAL_NOT_PUSHED" in os.environ:
+            raise ImageBuildError("Image build for im-1 failed with the exception: ...")
 
     def unpack(self, root: Path) -> None:
         if self.object_id:
@@ -160,10 +172,16 @@ class Workspace:
         async def tokens() -> list[Any]:
             return [SimpleNamespace(**who), SimpleNamespace(token_id="ak-2")]
 
-        return SimpleNamespace(
-            billing=SimpleNamespace(rates=lambda: rates),
+        def ask() -> dict[str, Decimal]:
+            workspace.name = os.environ.get("LOCAL_WORKSPACE", "local")
+            return rates
+
+        workspace = SimpleNamespace(
+            name=None,  # as with Modal's, until something is asked of it
+            billing=SimpleNamespace(rates=ask),
             member_tokens=SimpleNamespace(list=SimpleNamespace(aio=tokens)),
         )
+        return workspace
 
 
 class Sandbox:
@@ -175,6 +193,7 @@ class Sandbox:
 
     @classmethod
     def create(cls, *, image: Image, runtime: str = "", **options: Any) -> "Sandbox":
+        image.load()
         sandbox = cls(_new("sb"))
         _asked("sandbox", options)
         if away := os.environ.get("LOCAL_GONE"):  # a file that you move away meanwhile
@@ -192,6 +211,8 @@ class Sandbox:
     def exec(
         self, *args: str, workdir: str = "/", env: Any = None, **options: Any
     ) -> Any:
+        if (size := sum(map(len, args))) > 2**16:
+            raise Error(f"Total length of CMD arguments cannot exceed 65536: {size}")
         here, own = f"{self.root}/pytorch", f"{self.place}/ptcloud.pid"
         # A scratch file of this machine is one of the sandbox's only if it was copied
         tmp = os.environ["TMPDIR"]
@@ -208,10 +229,9 @@ class Sandbox:
                 workdir = "/"
         pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
         pipes |= {"stdin": subprocess.DEVNULL, "text": options.get("text", True)}
-        where = {"cwd": workdir.replace("/pytorch", here, 1)}
-        return subprocess.Popen(
-            command, env={**os.environ, **(env or {})}, **pipes, **where
-        )
+        where = {"cwd": workdir.replace("/pytorch", here, 1), "start_new_session": True}
+        env = {**os.environ, **(env or {}), "LOCAL_SANDBOX": self.object_id}
+        return subprocess.Popen(command, env=env, **pipes, **where)
 
     def copy_from_local(self, local: Any, remote: str) -> None:
         _put(local, self.root, remote)
@@ -241,6 +261,7 @@ class Sandbox:
 
     def terminate(self) -> None:
         (self.place / "ended").touch()
+        _sweep([f"LOCAL_SANDBOX={self.object_id}"])
 
 
 def _kill(pids: list[int]) -> None:
@@ -248,13 +269,17 @@ def _kill(pids: list[int]) -> None:
     for pid in pids:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(pid, signal.SIGKILL)
-    marks = [f"LOCAL_PID={pid}\0".encode() for pid in pids]
+    _sweep([f"LOCAL_PID={pid}" for pid in pids])
+
+
+def _sweep(marks: list[str]) -> None:
+    """End every process that has one of these in its environment, with its group."""
     left = bool(marks)
     while left:  # one may be starting another
         left = False
         for path in Path("/proc").glob("[0-9]*/environ"):
             with contextlib.suppress(OSError):
-                if any(mark in path.read_bytes() for mark in marks):
+                if any(f"{mark}\0".encode() in path.read_bytes() for mark in marks):
                     group = os.getpgid(int(path.parent.name))
                     os.killpg(group, signal.SIGKILL)
                     left = True
@@ -314,8 +339,7 @@ class Cls:
         self.stopped = False
 
     def __call__(self) -> Any:
-        collect, run = Method(self, "collect"), Method(self, "run")
-        return SimpleNamespace(collect=collect, run=run, update_autoscaler=run.update)
+        return SimpleNamespace(collect=Method(self, "collect"), run=Method(self, "run"))
 
     def boot(self) -> Any:
         object_id = _new("ta")
@@ -362,8 +386,7 @@ class Cls:
 class Method:
     def __init__(self, cls: Cls, name: str) -> None:
         self.cls, self.name = cls, name
-        if "LOCAL_OLD_SDK" not in os.environ:
-            self.autoscaler = SimpleNamespace(update=self.update)
+        self.autoscaler = SimpleNamespace(update=self.update)
 
     def update(self, *, max_containers: int) -> None:
         _asked("limit", {"max_containers": max_containers})
@@ -420,6 +443,8 @@ class App:
 
         _asked("app", {"name": self.name, "tags": self.tags})
         progress.POLL_SECONDS = 0.2  # a terminal then shows even what takes a second
+        for cls in self.classes:
+            cls.options["image"].load()
         try:
             yield self
         except KeyboardInterrupt:

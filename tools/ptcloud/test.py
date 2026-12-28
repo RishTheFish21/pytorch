@@ -77,6 +77,7 @@ THREADS = 4
 MODES = {
     "PYTORCH_TEST_RERUN_DISABLED_TESTS": "ptcloud does not run tests in that mode",
     "PYTORCH_TEST_DO_NOT_USE_PYTEST": "ptcloud does not run tests in that mode",
+    "EXPECTTEST_ACCEPT": "a failing test would pass, as the new expectation",
     "PYTORCH_COLLECT_EXPECT": "a failing test would pass, as the new expectation",
     "PYTORCH_OPCHECK_ACCEPT": "a failing test would pass, as the new expectation",
     "PYTORCH_COMPARE_XLA": "test_meta.py would compare with its file and run no test",
@@ -298,20 +299,23 @@ def filters_tests(pytest_args: list[str]) -> bool:
     return any(_has_flag(pytest_args, flag) for flag in _FILTER_LONG)
 
 
-def check_env(env: Mapping[str, str]) -> None:
-    """Exit if -e asks for a mode ptcloud can't report on or a variable it manages."""
+def check_env(env: Mapping[str, str], pytest_args: Sequence[str] = ()) -> None:
+    """Exit if -e or PYTEST_ARGS asks for a mode ptcloud can't report on or a variable
+    it manages."""
     for name, value in env.items():
+        run = f"python -m tools.ptcloud run env {name}={shlex.quote(value)}"
         if why := MODES.get(name):
-            log.error("ptcloud test can't run with %s=%s: %s", name, value, why)
+            told = name, value, why, run
+            log.error("ptcloud test can't run with %s=%s: %s; use `%s ...`", *told)
             sys.exit(1)
         if name in MANAGED_ENV or name.endswith("_NUM_THREADS"):
-            pair = f"{name}={shlex.quote(value)}"
-            log.error(
-                "ptcloud test manages %s itself; use `ptcloud run env %s pytest ...`",
-                name,
-                pair,
-            )
+            log.error("ptcloud test manages %s itself; use `%s pytest ...`", name, run)
             sys.exit(1)
+    if _has_flag(pytest_args, "--accept"):
+        why = MODES["EXPECTTEST_ACCEPT"]
+        told = why, "python -m tools.ptcloud run ... --accept"
+        log.error("ptcloud test can't run with --accept: %s; use `%s`", *told)
+        sys.exit(1)
 
 
 def has_pytest_parametrize(name: str, commit: str) -> bool:
@@ -916,7 +920,8 @@ def _log_plan(
     took = progress.span(seconds)
     price = magenta(f"~${cost:.2f}")
     parts = total, count(len(shards), "shard"), f"up to {ctrs}", f"~{took}", price
-    log.debug("plan: %s", dim(" • ").join(parts))
+    level = detail_level.get() if len(shards) > 1 else logging.DEBUG
+    log.log(level, "plan: %s", dim(" • ").join(parts))
     return {"seconds": seconds, "cost_usd": cost, "containers": containers}
 
 
@@ -1026,11 +1031,7 @@ def dispatch(
             caps = split_cap(*sizes, cap, state.procs) if both else (cap,)
             for kind, share in zip(sorted(calls), caps):
                 if share != fleet.cap:
-                    instance = instances[kind]
-                    if hasattr(instance.run, "autoscaler"):
-                        instance.run.autoscaler.update(max_containers=share)
-                    else:  # Modal's SDK before 1.6.2
-                        instance.update_autoscaler(max_containers=share)
+                    instances[kind].run.autoscaler.update(max_containers=share)
 
         def results(kind: str) -> Iterator[worker.Ran | Exception]:
             """The shards that a class gets, as they come back."""
@@ -1527,7 +1528,7 @@ def run_tests(
             "not_collected": list(failures.values()),
             "excluded": [{"file": f, "reason": why} for f, why in left_out.items()],
         }
-        code = 1 if gaps["not_collected"] else 0
+        code = 1 if gaps["not_collected"] else 0 if shards else 5  # as pytest exits
         estimate = _log_plan(shards, cap, procs, rate)
         address = workers.address if workers is not None else None
         if listing:
