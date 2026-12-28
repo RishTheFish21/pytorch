@@ -1077,11 +1077,18 @@ class VariableBuilder:
             return None
 
         if self.source != result.source:
-            dup_guard = make_dupe_guard(self.source, result.source)
+            # DUPLICATE_INPUT skips optimizer sources, so optimizers take the
+            # ID_MATCH fallback below.
+            dup_guard = (
+                None
+                if isinstance(result, OptimizerVariable)
+                else make_dupe_guard(self.source, result.source)
+            )
             if dup_guard is not None:
                 self.install_guards(dup_guard)
             elif (
-                is_from_attr_proxy_source(self.source)
+                isinstance(result, OptimizerVariable)
+                or is_from_attr_proxy_source(self.source)
                 or isinstance(self.source, MappingProxyMappingSource)
                 or (
                     result.source is not None
@@ -1095,11 +1102,15 @@ class VariableBuilder:
                     raise AssertionError("Tracked alias must have a source")
                 # make_dupe_guard cannot relate local and global sources. Reusing
                 # the tracker still requires both sources to resolve to the same
-                # object (a base module, or the mapping behind a mappingproxy), so
-                # pin each source to its compile-time object.
+                # object (an optimizer, a base module, or the mapping behind a
+                # mappingproxy), so pin each source to its compile-time object.
+                # A constant source cannot be guarded and needs no guard.
                 install_guard(
-                    self.source.make_guard(GuardBuilder.ID_MATCH),
-                    result.source.make_guard(GuardBuilder.ID_MATCH),
+                    *(
+                        source.make_guard(GuardBuilder.ID_MATCH)
+                        for source in (self.source, result.source)
+                        if not is_constant_source(source)
+                    )
                 )
 
         if (
@@ -1866,11 +1877,8 @@ class VariableBuilder:
         elif isinstance(value, torch.optim.Optimizer):
             self.install_guards(GuardBuilder.ID_MATCH)
             self.source = OptimizerSource(self.source)
-            return OptimizerVariable(
-                value,
-                source=self.source,
-                mutation_type=AttributeMutationExisting(),
-            )
+            result = OptimizerVariable(value, source=self.source)
+            return self.tx.output.side_effects.track_object_existing(value, result)
         elif isinstance(value, torch.DispatchKeySet):
             self.install_guards(GuardBuilder.DISPATCH_KEY_SET_MATCH)
             return DispatchKeySetVariable(value)
